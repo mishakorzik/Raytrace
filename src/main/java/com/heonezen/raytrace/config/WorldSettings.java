@@ -20,6 +20,8 @@ public final class WorldSettings {
     private final boolean hideProjectiles;
     private final boolean hideMisc;
     private final int surfaceBuffer;
+    private final int[] bandTops;
+    private final Material[] bandBlocks;
 
     public WorldSettings(boolean enabled, List<LayerBand> rawLayers, boolean hideMobs, boolean hidePlayers, int surfaceBuffer) {
         this(enabled, rawLayers, hideMobs, hidePlayers, true, true, true, true, true, surfaceBuffer);
@@ -44,6 +46,19 @@ public final class WorldSettings {
         sorted.sort(Comparator.comparingInt(LayerBand::belowY).reversed());
         this.layers = List.copyOf(sorted);
         this.maskCeilingY = sorted.isEmpty() ? Integer.MIN_VALUE : sorted.get(0).belowY();
+        this.bandTops = new int[sorted.size()];
+        this.bandBlocks = new Material[sorted.size()];
+        for (int i = 0; i < sorted.size(); i++) {
+            bandTops[i] = sorted.get(i).belowY();
+            bandBlocks[i] = sorted.get(i).block();
+        }
+    }
+
+    public boolean sameTerrainMask(WorldSettings other) {
+        if (other == null || terrainMaskingEnabled() != other.terrainMaskingEnabled()) {
+            return false;
+        }
+        return !terrainMaskingEnabled() || (surfaceBuffer == other.surfaceBuffer && layers.equals(other.layers));
     }
 
     public boolean enabled() {
@@ -112,29 +127,16 @@ public final class WorldSettings {
     }
 
     public Material fakeBlockFor(int y) {
-        Material result = layers.get(layers.size() - 1).block();
-        for (LayerBand band : layers) {
-            if (y < band.belowY()) {
-                result = band.block();
+        int[] tops = bandTops;
+        Material[] blocks = bandBlocks;
+        Material result = blocks[blocks.length - 1];
+        for (int i = 0; i < tops.length; i++) {
+            if (y < tops[i]) {
+                result = blocks[i];
             } else {
                 break;
             }
         }
         return result;
-    }
-
-    public String describeLayers() {
-        if (layers.isEmpty()) {
-            return "none";
-        }
-        StringBuilder builder = new StringBuilder();
-        for (int i = 0; i < layers.size(); i++) {
-            LayerBand band = layers.get(i);
-            if (i > 0) {
-                builder.append(", ");
-            }
-            builder.append("below ").append(band.belowY()).append(" -> ").append(band.block().name());
-        }
-        return builder.toString();
     }
 }

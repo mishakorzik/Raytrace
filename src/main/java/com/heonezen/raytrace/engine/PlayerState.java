@@ -3,20 +3,19 @@ package com.heonezen.raytrace.engine;
 import com.heonezen.raytrace.config.GridSettings;
 import com.heonezen.raytrace.util.CellPos;
 import com.heonezen.raytrace.util.ConcurrentIntSet;
+import com.heonezen.raytrace.util.ConcurrentLongMap;
+import com.heonezen.raytrace.util.IntObjectMap;
 import com.heonezen.raytrace.util.LongIntMap;
 import io.netty.channel.Channel;
 import org.bukkit.World;
 
-import java.util.ArrayList;
 import java.util.Collection;
-import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
-import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Predicate;
 
 // Per-player state. Netty threads touch only the concurrent fields; everything else is tick-thread only.
 final class PlayerState {
@@ -53,9 +52,8 @@ final class PlayerState {
         long hiddenSinceTick = -1L;
     }
 
-    private final Set<CellPos> visibleCells = ConcurrentHashMap.newKeySet();
-    // Earned cells grouped by the chunk column of their minimum corner.
-    private final ConcurrentHashMap<Long, Set<CellPos>> columns = new ConcurrentHashMap<>();
+    // Earned cells: one bit each, grouped by the chunk column of their minimum corner; readable from any thread without allocating.
+    private final VisibleCells cells = new VisibleCells();
     private final AtomicInteger cellVersion = new AtomicInteger();
 
     private final ConcurrentHashMap<Integer, HiddenEntity> hiddenEntities = new ConcurrentHashMap<>();
@@ -116,11 +114,247 @@ final class PlayerState {
     private int rayCursor;
     private int rayProgress;
     private int refinePass;
-    private List<CellPos> deferredCells = new ArrayList<>();
+    private List<CellPos> deferredCells = List.of();
 
-    private final Map<Integer, EntityCheck> entityChecks = new HashMap<>();
+    private final IntObjectMap<EntityCheck> entityChecks = new IntObjectMap<>(64);
     private volatile int entityScanId;
+    private int endingScanId;
+    private final Predicate<EntityCheck> staleCheck = check -> check.scanId != endingScanId;
+    private final Predicate<Integer> expiredReveal = scan -> scan < entityScanId - 1;
 
+    // Cells whose neighbours the open-air fill still has to look at (tick thread), nearest to the eye first: what the player looks
+    // at closes before the far end of a cavern. A binary min-heap on primitive arrays (packed cell key, distance), so queueing a
+    // cell allocates nothing. Bounded; a cell is in the queue at most once.
+    private static final int AIR_FILL_MAX_QUEUED = 16_384;
+    private long[] airFillKeys = new long[256];
+    private float[] airFillDistances = new float[256];
+    private int airFillSize;
+    private final LongIntMap airFillQueued = new LongIntMap(1024);
+
+    void offerAirFill(CellPos cell) {
+        offerAirFill(CellPos.pack(cell.cellX(), cell.cellY(), cell.cellZ()), cell.size());
+    }
+
+    // Queues a cell by its packed key; nothing happens if it is queued already. A full queue drops its far half first: while
+    // flying it fills with cells left far behind, and the new ones near the player matter more.
+    void offerAirFill(long key, int size) {
+        if (airFillQueued.get(key, -1) >= 0) {
+            return;
+        }
+        if (airFillSize >= AIR_FILL_MAX_QUEUED) {
+            dropFarAirFill(size);
+        }
+        airFillQueued.put(key, 0);
+        pushAirFill(key, fillDistanceSq(key, size));
+    }
+
+    // Keeps the nearer half of the queue, measured from where the eye is now, and forgets the rest (they can be queued again).
+    private void dropFarAirFill(int size) {
+        int count = airFillSize;
+        long[] keys = java.util.Arrays.copyOf(airFillKeys, count);
+        long[] order = new long[count];
+        for (int i = 0; i < count; i++) {
+            order[i] = ((long) Float.floatToIntBits(fillDistanceSq(keys[i], size)) << 32) | i;
+        }
+        java.util.Arrays.sort(order);
+        int keep = count / 2;
+        airFillSize = 0;
+        for (int i = 0; i < count; i++) {
+            long key = keys[(int) order[i]];
+            if (i < keep) {
+                pushAirFill(key, Float.intBitsToFloat((int) (order[i] >>> 32)));
+            } else {
+                airFillQueued.put(key, -1);
+            }
+        }
+    }
+
+    // Open cells whose look at a neighbour failed only because the eye did not see it from where it was: from another spot it may.
+    // They go back into the queue once the eye has moved on, so a lone cube in open air is not left behind for good.
+    private static final int FILL_RETRY_MAX = 8_192;
+    private static final double FILL_RETRY_MOVE_SQ = 2.0 * 2.0;
+    private long[] fillRetryKeys = new long[64];
+    private int fillRetrySize;
+    private final LongIntMap fillRetryQueued = new LongIntMap(64);
+    private boolean fillRetryEyeValid;
+    private double fillRetryEyeX;
+    private double fillRetryEyeY;
+    private double fillRetryEyeZ;
+
+    // Remembers a cell to look at again later; nothing happens if it is remembered already or the list is full.
+    void addFillRetry(long key) {
+        if (fillRetrySize >= FILL_RETRY_MAX || fillRetryQueued.get(key, -1) >= 0) {
+            return;
+        }
+        if (!fillRetryEyeValid) {
+            // The spot it failed from: it is due once the eye has moved away from here.
+            fillRetryEyeValid = true;
+            fillRetryEyeX = eyeX;
+            fillRetryEyeY = eyeY;
+            fillRetryEyeZ = eyeZ;
+        }
+        if (fillRetrySize == fillRetryKeys.length) {
+            fillRetryKeys = java.util.Arrays.copyOf(fillRetryKeys, fillRetrySize * 2);
+        }
+        fillRetryKeys[fillRetrySize++] = key;
+        fillRetryQueued.put(key, 0);
+    }
+
+    // Whether the scan now running was started with the player neither moving nor turning (tick thread).
+    private boolean lastScanStill;
+    // Whether the current pass of the ray pattern has been cast in full (tick thread).
+    private boolean passComplete;
+
+    void setPassComplete(boolean complete) {
+        passComplete = complete;
+    }
+
+    boolean lastScanStill() {
+        return lastScanStill;
+    }
+
+    // Where the rays last queued already-real cells for the fill again (tick thread).
+    private boolean reofferValid;
+    private double reofferX;
+    private double reofferY;
+    private double reofferZ;
+
+    // Whether real cells the rays reach may be queued for the fill again: once per new pass of the rays, or once the eye has moved
+    // 2 blocks since the last time. Standing still the passes are few, so this ends.
+    boolean reofferDue(boolean newPass) {
+        if (reofferValid && !newPass) {
+            double dx = eyeX - reofferX;
+            double dy = eyeY - reofferY;
+            double dz = eyeZ - reofferZ;
+            if (dx * dx + dy * dy + dz * dz < FILL_RETRY_MOVE_SQ) {
+                return false;
+            }
+        }
+        reofferValid = true;
+        reofferX = eyeX;
+        reofferY = eyeY;
+        reofferZ = eyeZ;
+        return true;
+    }
+
+    // Whether remembered cells are waiting and the eye has moved far enough since the last retry to see them differently.
+    boolean fillRetryDue() {
+        if (fillRetrySize == 0 || !fillRetryEyeValid) {
+            return false;
+        }
+        double dx = eyeX - fillRetryEyeX;
+        double dy = eyeY - fillRetryEyeY;
+        double dz = eyeZ - fillRetryEyeZ;
+        return dx * dx + dy * dy + dz * dz >= FILL_RETRY_MOVE_SQ;
+    }
+
+    // Puts the remembered cells back into the fill queue, when due; true if it did.
+    boolean takeFillRetries(int size) {
+        if (!fillRetryDue()) {
+            return false;
+        }
+        for (int i = 0; i < fillRetrySize; i++) {
+            offerAirFill(fillRetryKeys[i], size);
+        }
+        fillRetrySize = 0;
+        fillRetryQueued.clear();
+        // The next failures set the spot afresh.
+        fillRetryEyeValid = false;
+        return true;
+    }
+
+    private float fillDistanceSq(long key, int size) {
+        double half = size / 2.0;
+        double dx = CellPos.unpackX(key) * (double) size + half - eyeX;
+        double dy = CellPos.unpackY(key) * (double) size + half - eyeY;
+        double dz = CellPos.unpackZ(key) * (double) size + half - eyeZ;
+        return (float) (dx * dx + dy * dy + dz * dz);
+    }
+
+    private void pushAirFill(long key, float distance) {
+        if (airFillSize == airFillKeys.length) {
+            airFillKeys = java.util.Arrays.copyOf(airFillKeys, airFillSize * 2);
+            airFillDistances = java.util.Arrays.copyOf(airFillDistances, airFillSize * 2);
+        }
+        int index = airFillSize++;
+        // Sift up.
+        while (index > 0) {
+            int parent = (index - 1) >>> 1;
+            if (airFillDistances[parent] <= distance) {
+                break;
+            }
+            airFillKeys[index] = airFillKeys[parent];
+            airFillDistances[index] = airFillDistances[parent];
+            index = parent;
+        }
+        airFillKeys[index] = key;
+        airFillDistances[index] = distance;
+    }
+
+    // The packed key of the nearest queued cell, removed from the queue; only call while hasAirFill().
+    long pollAirFill() {
+        long result = airFillKeys[0];
+        int last = --airFillSize;
+        if (last > 0) {
+            long key = airFillKeys[last];
+            float distance = airFillDistances[last];
+            int index = 0;
+            // Sift down.
+            while (true) {
+                int child = 2 * index + 1;
+                if (child >= last) {
+                    break;
+                }
+                if (child + 1 < last && airFillDistances[child + 1] < airFillDistances[child]) {
+                    child++;
+                }
+                if (airFillDistances[child] >= distance) {
+                    break;
+                }
+                airFillKeys[index] = airFillKeys[child];
+                airFillDistances[index] = airFillDistances[child];
+                index = child;
+            }
+            airFillKeys[index] = key;
+            airFillDistances[index] = distance;
+        }
+        // Looked at from now on, so the rays may queue it again later (from another position its neighbours can look different).
+        airFillQueued.put(result, -1);
+        if (airFillSize == 0) {
+            airFillQueued.clear();
+        } else if (airFillQueued.size() > AIR_FILL_INDEX_LIMIT) {
+            // A player who never stops (a long flight) never empties the queue: keep only what is still queued, or the index of
+            // every cell ever looked at would grow without end.
+            airFillQueued.clear();
+            for (int i = 0; i < airFillSize; i++) {
+                airFillQueued.put(airFillKeys[i], 0);
+            }
+        }
+        return result;
+    }
+
+    // How many cells the queue's index holds (tests).
+    int airFillIndexSize() {
+        return airFillQueued.size();
+    }
+
+    // Entries the queue's index may hold (queued plus already looked at) before it is rebuilt from the queue alone.
+    private static final int AIR_FILL_INDEX_LIMIT = AIR_FILL_MAX_QUEUED * 4;
+
+    // Puts a cell back, when the time ran out half-way through its neighbours.
+    void requeueAirFill(long key, int size) {
+        offerAirFill(key, size);
+    }
+
+    boolean hasAirFill() {
+        return airFillSize > 0;
+    }
+
+    // The ray contexts of this player's scans and look-direction passes, kept and reset for each use (tick thread only).
+    RaytraceEngine.RayContext scanContext;
+    RaytraceEngine.RayContext focusContext;
+    // The deferred cells one scan took over, by key: they are not deferred a second time (tick thread, cleared every scan).
+    final LongIntMap carriedCells = new LongIntMap(256);
     final LongIntMap focusTouched = new LongIntMap(512);
     final LongIntMap scanTouched = new LongIntMap(2048);
 
@@ -143,14 +377,37 @@ final class PlayerState {
 
     void setWorld(World world) {
         this.world = world;
+        noteWorldHeight(world);
+    }
+
+    // New cell columns cover this world's height (a mocked world without one keeps the widest range).
+    private void noteWorldHeight(World world) {
+        if (world == null) {
+            return;
+        }
+        try {
+            cells.setHeightRange(world.getMinHeight(), world.getMaxHeight());
+        } catch (RuntimeException ignored) {
+            // Keep the previous range.
+        }
     }
 
     boolean isCellVisible(CellPos cell) {
-        return visibleCells.contains(cell);
+        return cells.contains(cell);
+    }
+
+    // The same by coordinates, with no object made.
+    boolean isCellVisible(int cellX, int cellY, int cellZ, int cellSize) {
+        return cells.contains(cellX, cellY, cellZ, cellSize);
+    }
+
+    // Whether the cell holding this block is earned.
+    boolean isBlockVisible(int blockX, int blockY, int blockZ, int cellSize) {
+        return cells.contains(Math.floorDiv(blockX, cellSize), Math.floorDiv(blockY, cellSize), Math.floorDiv(blockZ, cellSize), cellSize);
     }
 
     boolean hasVisibleCells() {
-        return !visibleCells.isEmpty();
+        return !cells.isEmpty();
     }
 
     // Bumped whenever the set of earned cells changes; entity verdicts depend on it.
@@ -159,8 +416,14 @@ final class PlayerState {
     }
 
     void markCellVisible(CellPos cell) {
-        if (visibleCells.add(cell)) {
-            columns.computeIfAbsent(columnKey(cell.chunkX(), cell.chunkZ()), ignored -> ConcurrentHashMap.newKeySet()).add(cell);
+        if (cells.add(cell)) {
+            cellVersion.incrementAndGet();
+        }
+    }
+
+    // Takes one earned cell back (any thread): something valuable appeared in it out of the viewer's sight.
+    void forgetCell(int cellX, int cellY, int cellZ, int cellSize) {
+        if (cells.remove(cellX, cellY, cellZ, cellSize)) {
             cellVersion.incrementAndGet();
         }
     }
@@ -171,71 +434,105 @@ final class PlayerState {
     }
 
     private boolean columnHasCells(int chunkX, int chunkZ) {
-        Set<CellPos> set = columns.get(columnKey(chunkX, chunkZ));
-        return set != null && !set.isEmpty();
+        return cells.hasColumn(chunkX, chunkZ);
     }
 
-    private static long columnKey(int chunkX, int chunkZ) {
-        return ((long) chunkX << 32) ^ (chunkZ & 0xffffffffL);
+    void knowColumn(int chunkX, int chunkZ, int cellSize) {
+        if (cells.fillColumn(chunkX, chunkZ, cellSize) != 0) {
+            cellVersion.incrementAndGet();
+        }
+    }
+
+    private final ConcurrentLongMap<Boolean> unmaskedChunks = new ConcurrentLongMap<>();
+
+    void noteUnmaskedChunk(int chunkX, int chunkZ) {
+        long key = VisibleCells.columnKey(chunkX, chunkZ);
+        if (unmaskedChunks.get(key) == null) {
+            unmaskedChunks.put(key, Boolean.TRUE);
+        }
+    }
+
+    void forgetUnmaskedChunk(int chunkX, int chunkZ) {
+        if (!unmaskedChunks.isEmpty()) {
+            unmaskedChunks.remove(VisibleCells.columnKey(chunkX, chunkZ));
+        }
+    }
+
+    void knowUnmaskedChunks(int centerChunkX, int centerChunkZ, int radiusChunks, int cellSize) {
+        if (unmaskedChunks.isEmpty()) {
+            return;
+        }
+        unmaskedChunks.forEach((key, value) -> {
+            int chunkX = (int) (key >> 32);
+            int chunkZ = (int) key;
+            if (Math.abs(chunkX - centerChunkX) <= radiusChunks && Math.abs(chunkZ - centerChunkZ) <= radiusChunks) {
+                knowColumn(chunkX, chunkZ, cellSize);
+            }
+        });
+        unmaskedChunks.clear();
+    }
+
+    private static final int HIDDEN_CHANGES_MAX = 512;
+    private final long[] hiddenChanges = new long[HIDDEN_CHANGES_MAX];
+    private int hiddenChangeCount;
+    private volatile boolean hiddenChangesPending;
+    long[] hiddenChangeScratch = new long[HIDDEN_CHANGES_MAX];
+    RaytraceEngine.MaskProbe entityProbe;
+
+    void noteHiddenChange(int x, int y, int z) {
+        synchronized (hiddenChanges) {
+            if (hiddenChangeCount < HIDDEN_CHANGES_MAX) {
+                hiddenChanges[hiddenChangeCount++] = CellPos.pack(x, y, z);
+            }
+        }
+        hiddenChangesPending = true;
+    }
+
+    boolean hasHiddenChanges() {
+        return hiddenChangesPending;
+    }
+
+    int takeHiddenChanges(long[] into) {
+        synchronized (hiddenChanges) {
+            hiddenChangesPending = false;
+            int count = Math.min(hiddenChangeCount, into.length);
+            System.arraycopy(hiddenChanges, 0, into, 0, count);
+            hiddenChangeCount = 0;
+            return count;
+        }
     }
 
     // Forgets the cells whose minimum corner is in this chunk column.
     void forgetColumn(int chunkX, int chunkZ) {
-        Set<CellPos> removed = columns.remove(columnKey(chunkX, chunkZ));
-        if (removed != null && !removed.isEmpty()) {
-            visibleCells.removeAll(removed);
+        if (cells.forgetColumn(chunkX, chunkZ) > 0) {
             cellVersion.incrementAndGet();
         }
     }
 
-    // Forgets cells outside the radius; returns the first ring for re-masking (the client unloaded the rest).
-    Set<CellPos> forgetOutside(int centerChunkX, int centerChunkZ, int radiusChunks) {
-        Set<CellPos> forgotten = null;
-        boolean changed = false;
-        for (Map.Entry<Long, Set<CellPos>> entry : columns.entrySet()) {
-            long key = entry.getKey();
-            int columnX = (int) (key >> 32);
-            int columnZ = (int) key;
-            int deltaX = Math.abs(columnX - centerChunkX);
-            int deltaZ = Math.abs(columnZ - centerChunkZ);
-            if (deltaX <= radiusChunks && deltaZ <= radiusChunks) {
-                continue;
-            }
-            Set<CellPos> cells = entry.getValue();
-            columns.remove(key, cells);
-            visibleCells.removeAll(cells);
-            changed = true;
-            if (Math.max(deltaX, deltaZ) <= radiusChunks + 1) {
-                if (forgotten == null) {
-                    forgotten = new HashSet<>();
-                }
-                forgotten.addAll(cells);
-            }
+    // Forgets the cells outside the radius, without sending anything: the client keeps what it saw there, and only changes made
+    // there from now on reach it masked until it comes back. Returns how many cells were forgotten.
+    int forgetOutside(int centerChunkX, int centerChunkZ, int radiusChunks) {
+        // Cells are only earned inside the radius, so nothing new lies outside it until the centre or the radius moves.
+        if (forgetValid && centerChunkX == forgetCenterX && centerChunkZ == forgetCenterZ && radiusChunks == forgetRadius) {
+            return 0;
         }
-        if (changed) {
+        forgetValid = true;
+        forgetCenterX = centerChunkX;
+        forgetCenterZ = centerChunkZ;
+        forgetRadius = radiusChunks;
+        int forgotten = cells.forgetOutside(centerChunkX, centerChunkZ, radiusChunks);
+        if (forgotten > 0) {
             cellVersion.incrementAndGet();
         }
-        return forgotten == null ? Set.of() : forgotten;
+        return forgotten;
     }
 
     // Forgets every earned cell and returns them for re-masking (config reload).
     Set<CellPos> forgetInside() {
-        Set<CellPos> forgotten = new HashSet<>();
-        boolean changed = false;
-        for (Map.Entry<Long, Set<CellPos>> entry : columns.entrySet()) {
-            long key = entry.getKey();
-            int columnX = (int) (key >> 32);
-            int columnZ = (int) key;
-            Set<CellPos> cells = entry.getValue();
-            if (cells == null || cells.isEmpty()) {
-                continue;
-            }
-            columns.remove(key, cells);
-            visibleCells.removeAll(cells);
-            forgotten.addAll(cells);
-            changed = true;
-        }
-        if (changed) {
+        Set<CellPos> forgotten = cells.snapshot();
+        cells.clear();
+        forgetValid = false;
+        if (!forgotten.isEmpty()) {
             cellVersion.incrementAndGet();
         }
         lastScanTick = Long.MIN_VALUE;
@@ -243,7 +540,7 @@ final class PlayerState {
         pendingDeferredReveals = false;
         refinePass = 0;
         resetFrontier();
-        deferredCells = new ArrayList<>();
+        deferredCells = List.of();
         return forgotten;
     }
 
@@ -254,8 +551,8 @@ final class PlayerState {
 
     // Forgets the terrain the viewer had earned, without touching the hidden entities.
     void clearVisibleCells() {
-        visibleCells.clear();
-        columns.clear();
+        cells.clear();
+        forgetValid = false;
         cellVersion.incrementAndGet();
         lastScanTick = Long.MIN_VALUE;
         lastScanWorld = null;
@@ -264,10 +561,20 @@ final class PlayerState {
         rayProgress = 0;
         refinePass = 0;
         resetFrontier();
-        deferredCells = new ArrayList<>();
+        deferredCells = List.of();
         focusValid = false;
         bubbleValid = false;
         entityChecks.clear();
+        airFillSize = 0;
+        airFillQueued.clear();
+        fillRetrySize = 0;
+        fillRetryQueued.clear();
+        fillRetryEyeValid = false;
+        reofferValid = false;
+        synchronized (hiddenChanges) {
+            hiddenChangeCount = 0;
+            hiddenChangesPending = false;
+        }
     }
 
     void incrementTick() {
@@ -295,21 +602,29 @@ final class PlayerState {
             boolean barelyTurned = yawDelta(yaw, lastScanYaw) < settings.yawThresholdDegrees() && Math.abs(pitch - lastScanPitch) < settings.pitchThresholdDegrees();
             still = barelyMoved && barelyTurned;
         }
+        lastScanStill = still;
         if (!still) {
             // Real movement: the next idle period refines from the start again.
             refinePass = 0;
             resetFrontier();
         }
-        if (still && !pendingDeferredReveals) {
-            if (refinePass >= refinePasses) {
-                return false;
+        if (still) {
+            // Nothing pending means the previous pass is done as well.
+            if (passComplete || !pendingDeferredReveals) {
+                if (refinePass < refinePasses) {
+                    // Nothing moved: the next shifted pass starts at once, even while the fill still has work (it carries on
+                    // alongside); these passes are what catch the cubes missed in flight.
+                    refinePass++;
+                    rayProgress = 0;
+                    passComplete = false;
+                } else if (!pendingDeferredReveals) {
+                    return false;
+                }
             }
-            // The previous pass is complete and nothing moved: run a shifted pass.
-            refinePass++;
-            rayProgress = 0;
         } else if (!pendingDeferredReveals || !sameWorld) {
             // A scan started by movement begins a new pass over the ray pattern.
             rayProgress = 0;
+            passComplete = false;
         }
         lastScanWorld = worldName;
         lastScanX = x;
@@ -427,6 +742,17 @@ final class PlayerState {
         return rayProgress;
     }
 
+    // The next ray of the front cone (the part of the pattern on the screen) for a moving player's scans.
+    private int frontCursor;
+
+    int frontCursor() {
+        return frontCursor;
+    }
+
+    void advanceFrontCursor(int cast, int frontCount) {
+        frontCursor = frontCount <= 0 ? 0 : (frontCursor + cast) % frontCount;
+    }
+
     // Records how many rays this scan cast; the next scan continues after them.
     void advanceRays(int cast, int planSize) {
         if (planSize <= 0) {
@@ -437,14 +763,22 @@ final class PlayerState {
         rayProgress += cast;
     }
 
+    // Cells a scan found but had no room to send get one more scan, and only a fresh one: a cell is revealed with what is in it at
+    // that moment, so one kept for seconds could show ore hidden there since the rays saw it (a cave filled in meanwhile). Older
+    // ones are dropped; the rays find them again if they are still in view.
+    private static final long DEFERRED_MAX_AGE_TICKS = 10;
+    private long deferredTick;
+
+    // The deferred cells, handed over (the caller may change the list): an empty one when there are none or they are too old.
     List<CellPos> takeDeferredCells() {
         List<CellPos> result = deferredCells;
-        deferredCells = new ArrayList<>();
-        return result;
+        deferredCells = List.of();
+        return tickCounter - deferredTick > DEFERRED_MAX_AGE_TICKS ? List.of() : result;
     }
 
     void setDeferredCells(List<CellPos> cells) {
         deferredCells = cells;
+        deferredTick = tickCounter;
     }
 
     // Whether the cheap every-tick look-direction pass is worth running: it is skipped while the player neither moves nor turns.
@@ -603,8 +937,22 @@ final class PlayerState {
         clientEntities.put(uuid, entityId);
     }
 
+    // The viewer's own projectiles on the client (any thread).
+    private final ConcurrentIntSet ownProjectiles = new ConcurrentIntSet();
+
+    void markOwnProjectile(int entityId) {
+        ownProjectiles.add(entityId);
+    }
+
+    boolean isOwnProjectile(int entityId) {
+        return !ownProjectiles.isEmpty() && ownProjectiles.contains(entityId);
+    }
+
     // Records that the client no longer has this entity. Safe on any thread.
     void noteClientRemove(int entityId) {
+        if (ownProjectiles.contains(entityId)) {
+            ownProjectiles.remove(entityId);
+        }
         UUID uuid = clientEntityUuids.remove(entityId);
         if (uuid != null) {
             clientEntities.remove(uuid, entityId);
@@ -620,6 +968,7 @@ final class PlayerState {
     void forgetClientEntities() {
         clientEntityUuids.clear();
         clientEntities.clear();
+        ownProjectiles.clear();
     }
 
     // The current pass over nearby entities, or null between passes (tick thread only).
@@ -698,9 +1047,12 @@ final class PlayerState {
     }
 
     int beginEntityScan() {
-        int id = ++entityScanId;
+        int id = entityScanId + 1;
+        entityScanId = id;
         // A reveal is only exempt for about one scan; after that the normal verdict applies.
-        revealedAt.values().removeIf(scan -> scan < id - 1);
+        if (!revealedAt.isEmpty()) {
+            revealedAt.values().removeIf(expiredReveal);
+        }
         return id;
     }
 
@@ -716,12 +1068,59 @@ final class PlayerState {
 
     // Drops verdicts of entities that were not part of the scan that just ended.
     void endEntityScan(int scanId) {
-        entityChecks.values().removeIf(check -> check.scanId != scanId);
+        endingScanId = scanId;
+        entityChecks.removeIf(staleCheck);
     }
 
     // Drops cached entity verdicts, so the next scan re-traces them.
     void invalidateEntityChecks() {
         entityChecks.clear();
+    }
+
+    // Client resets (login, respawn, world change) seen on the Netty thread; the tick thread catches up with them.
+    private final AtomicInteger clientResets = new AtomicInteger();
+    private int handledClientResets;
+    // Where forgetOutside last looked (tick thread only; a reset from Netty only empties the cells, which needs no new look).
+    private boolean forgetValid;
+    private int forgetCenterX;
+    private int forgetCenterZ;
+    private int forgetRadius;
+    // Ticks in a row the client's world and the player's world disagreed (tick thread only).
+    private int worldMismatchTicks;
+
+    // The client has just dropped its whole world (any thread). Nothing it had earned or knew survives, and every
+    // packet after this one belongs to newWorld; null keeps the current world when the packet names none.
+    void onClientReset(World newWorld) {
+        cells.clear();
+        cellVersion.incrementAndGet();
+        revealedAt.clear();
+        hiddenEntities.clear();
+        hiddenIds.clear();
+        convertedWaypoints.clear();
+        knownSpawns.clear();
+        forgetClientEntities();
+        unmaskedChunks.clear();
+        if (newWorld != null) {
+            world = newWorld;
+            noteWorldHeight(newWorld);
+        }
+        clientResets.incrementAndGet();
+    }
+
+    // Tick thread: true once after each client reset; the caller then drops its own pending work too.
+    boolean takeClientReset() {
+        int now = clientResets.get();
+        if (now == handledClientResets) {
+            return false;
+        }
+        handledClientResets = now;
+        return true;
+    }
+
+    // Tick thread: counts how long the worlds disagree; resets once they agree.
+    int noteWorldMismatch(boolean mismatch) {
+        worldMismatchTicks = mismatch ? worldMismatchTicks + 1 : 0;
+        return worldMismatchTicks;
     }
 
     // Forgets everything: used when the player changes world.

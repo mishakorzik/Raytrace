@@ -28,6 +28,21 @@ public record EntitySnapshot(UUID uuid, int entityId, double x, double y, double
     private static final MethodHandle GET_HEIGHT = handle(NMS_ENTITY, OBJ_TO_DOUBLE, "getBbHeight", "getHeight");
     private static final MethodHandle IS_REMOVED = handle(NMS_ENTITY, OBJ_TO_BOOL, "isRemoved");
     private static final MethodHandle IS_ALIVE = handle(NMS_ENTITY, OBJ_TO_BOOL, "isAlive");
+    // level() since 1.20, getLevel() before; a field read either way.
+    private static final MethodHandle GET_LEVEL = handle(NMS_ENTITY, OBJ_TO_OBJ, "level", "getLevel");
+
+    // The server level an entity is in, or null. Never checks the thread, so it is safe for entities of other regions.
+    public static Object levelOf(Entity entity) {
+        Object handle = handleOf(entity);
+        if (handle == null || GET_LEVEL == null) {
+            return null;
+        }
+        try {
+            return (Object) GET_LEVEL.invokeExact(handle);
+        } catch (Throwable throwable) {
+            return null;
+        }
+    }
 
     private static final boolean AVAILABLE = NMS_ENTITY != null && GET_ID != null && GET_UUID != null && GET_X != null && GET_Y != null && GET_Z != null && GET_WIDTH != null && GET_HEIGHT != null;
 
@@ -38,7 +53,7 @@ public record EntitySnapshot(UUID uuid, int entityId, double x, double y, double
         @Override
         protected MethodHandle computeValue(Class<?> type) {
             try {
-                Method method = type.getMethod("getHandleRaw");
+                Method method = Mappings.method(type, "getHandleRaw");
                 return MethodHandles.publicLookup().unreflect(method).asType(OBJ_TO_OBJ);
             } catch (ReflectiveOperationException | RuntimeException exception) {
                 return NONE;
@@ -120,7 +135,7 @@ public record EntitySnapshot(UUID uuid, int entityId, double x, double y, double
     }
     private static Class<?> load(String name) {
         try {
-            return Class.forName(name);
+            return Mappings.forName(name);
         } catch (ClassNotFoundException exception) {
             return null;
         }
@@ -131,7 +146,7 @@ public record EntitySnapshot(UUID uuid, int entityId, double x, double y, double
         }
         for (String name : names) {
             try {
-                Method method = owner.getMethod(name);
+                Method method = Mappings.method(owner, name);
                 return MethodHandles.publicLookup().unreflect(method).asType(generic);
             } catch (ReflectiveOperationException | RuntimeException ignored) {
                 // try the next name

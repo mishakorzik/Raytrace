@@ -4,15 +4,15 @@
     <modelVersion>4.0.0</modelVersion>
     <groupId>com.heonezen</groupId>
     <artifactId>raytrace</artifactId>
-    <version>1.0.3</version>
+    <version>1.0.4</version>
     <packaging>jar</packaging>
     <name>Raytrace</name>
     <description>Packet-level anti-ESP and anti-freecam protection. Hides terrain, ores, entities and hidden activity from clients until a player can legitimately see it.</description>
     <properties>
-        <maven.compiler.source>21</maven.compiler.source>
-        <maven.compiler.target>21</maven.compiler.target>
+        <java.release>17</java.release>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
-        <paper.version>1.21.11-R0.1-SNAPSHOT</paper.version>
+        <!-- Java 17 and the 1.20.4 API: the newest API that still runs on Java 17. Newer calls sit in compat and are used only when present. -->
+        <paper.version>1.20.4-R0.1-SNAPSHOT</paper.version>
         <maven.build.timestamp.format>yyyy-MM-dd HH:mm</maven.build.timestamp.format>
     </properties>
     <repositories>
@@ -57,13 +57,21 @@
                 <artifactId>maven-compiler-plugin</artifactId>
                 <version>3.13.0</version>
                 <configuration>
-                    <release>21</release>
+                    <release>${java.release}</release>
                 </configuration>
             </plugin>
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-jar-plugin</artifactId>
                 <version>3.4.2</version>
+                <configuration>
+                    <archive>
+                        <manifestEntries>
+                            <!-- Server internals are named the Mojang way: Paper must not remap this plugin. -->
+                            <paperweight-mappings-namespace>mojang</paperweight-mappings-namespace>
+                        </manifestEntries>
+                    </archive>
+                </configuration>
             </plugin>
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
@@ -77,4 +85,36 @@
             </plugin>
         </plugins>
     </build>
+    <profiles>
+        <!-- mvn -Platest package: also compile and test against the newest API. -->
+        <profile>
+            <id>latest</id>
+            <properties>
+                <paper.version>1.21.11-R0.1-SNAPSHOT</paper.version>
+                <java.release>21</java.release>
+            </properties>
+        </profile>
+        <!-- mvn -Plegacy compile: everything but the region-API classes must compile against the 1.18.2 API. -->
+        <profile>
+            <id>legacy</id>
+            <properties>
+                <paper.version>1.18.2-R0.1-SNAPSHOT</paper.version>
+                <maven.test.skip>true</maven.test.skip>
+            </properties>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-compiler-plugin</artifactId>
+                        <configuration>
+                            <excludes>
+                                <exclude>**/compat/RegionScheduling.java</exclude>
+                                <exclude>**/compat/PositionChanges.java</exclude>
+                            </excludes>
+                        </configuration>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+    </profiles>
 </project>

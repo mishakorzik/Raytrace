@@ -23,7 +23,7 @@ public final class EntityKinds {
             return EntityKind.PLAYER;
         }
         for (Class<?> current = type; current != null && current != Object.class; current = current.getSuperclass()) {
-            switch (current.getSimpleName()) {
+            switch (Mappings.simpleName(current)) {
                 // An armor stand is a living entity in the server, but it is furniture to players.
                 case "ArmorStand", "HangingEntity", "ItemFrame", "GlowItemFrame", "Painting", "LeashFenceKnotEntity", "Display" -> {
                     return EntityKind.DECOR;
@@ -51,7 +51,7 @@ public final class EntityKinds {
     private static Class<?> load(String name) {
         try {
             // Only used for isAssignableFrom: the class does not need to be initialised.
-            return Class.forName(name, false, EntityKinds.class.getClassLoader());
+            return Mappings.forName(name, false, EntityKinds.class.getClassLoader());
         } catch (ClassNotFoundException | LinkageError exception) {
             return null;
         }

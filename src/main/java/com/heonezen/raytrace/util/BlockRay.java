@@ -60,6 +60,8 @@ public final class BlockRay {
         int count = 0;
         boolean firstVoxel = true;
         Chunk chunk = null;
+        // The current chunk belongs to another region (Bukkit path on Folia only).
+        boolean foreign = false;
         Object nmsChunk = null;
         // Resolved once per ray: the chunk source lookup itself is not free.
         Object source = nmsSafe ? NmsBlockReader.chunkSource(world) : null;
@@ -71,6 +73,9 @@ public final class BlockRay {
         double entryT = 0.0;
         int entryAxis = -1;
         int cornerRun = 0;
+        // The section the ray is in and whether it is nothing but air (then no block of it is read).
+        int sectionY = Integer.MIN_VALUE;
+        boolean sectionAir = false;
 
         while (true) {
             double exitT = Math.min(tMaxX, Math.min(tMaxY, tMaxZ));
@@ -94,22 +99,29 @@ public final class BlockRay {
                 if (cx != chunkX || cz != chunkZ) {
                     chunkX = cx;
                     chunkZ = cz;
+                    sectionY = Integer.MIN_VALUE;
                     if (nmsSafe) {
                         nmsChunk = NmsBlockReader.chunkAt(source, cx, cz);
                     } else {
-                        chunk = world.isChunkLoaded(cx, cz) ? world.getChunkAt(cx, cz) : null;
+                        // A chunk of another region cannot be read here (Folia): it counts as a wall, never as open.
+                        foreign = !com.heonezen.raytrace.compat.Scheduling.ownsChunk(world, cx, cz);
+                        chunk = !foreign && world.isChunkLoaded(cx, cz) ? world.getChunkAt(cx, cz) : null;
                     }
                 }
                 // A thin segment is only a corner clip if the corner itself is open.
                 if (cornerClip && !isOpenCorner(world, nmsSafe, source, x, y, z, entryAxis, exitAxis, stepX, stepY, stepZ, chunk, nmsChunk, chunkX, chunkZ)) {
                     cornerClip = false;
                 }
+                if (nmsSafe && (y >> 4) != sectionY) {
+                    sectionY = y >> 4;
+                    sectionAir = NmsBlockReader.sectionHasOnlyAir(nmsChunk, y);
+                }
                 boolean occluding;
                 if (nmsSafe) {
                     // Partial blocks (stairs, slabs) are tested by their real shape, so rays pass their open parts.
-                    occluding = NmsBlockReader.occludesRay(nmsChunk, x, y, z, ex, ey, ez, tx, ty, tz);
+                    occluding = !sectionAir && NmsBlockReader.occludesRay(nmsChunk, x, y, z, ex, ey, ez, tx, ty, tz);
                 } else {
-                    occluding = chunk != null && chunk.getBlock(x & 15, y, z & 15).getType().isOccluding();
+                    occluding = foreign || (chunk != null && chunk.getBlock(x & 15, y, z & 15).getType().isOccluding());
                 }
                 if (occluding && !cornerClip) {
                     count++;
@@ -216,6 +228,10 @@ public final class BlockRay {
         }
         if (nmsSafe) {
             return NmsBlockReader.isOccluding(NmsBlockReader.chunkAt(source, cx, cz), x & 15, y, z & 15);
+        }
+        if (!com.heonezen.raytrace.compat.Scheduling.ownsChunk(world, cx, cz)) {
+            // Another region's chunk: a closed corner, so the ray does not slip through.
+            return true;
         }
         if (!world.isChunkLoaded(cx, cz)) {
             return false;

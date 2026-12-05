@@ -31,6 +31,13 @@ class RaytraceConfigTest {
         return new RaytraceConfig(plugins.plugin, file);
     }
 
+    @org.junit.jupiter.params.ParameterizedTest(name = "extra-view-chunks {0} -> {1}")
+    @org.junit.jupiter.params.provider.CsvSource({"0, 0", "1, 1", "4, 4", "9, 4", "-2, 0"})
+    void extraViewChunksStaysBetweenZeroAndFour(int configured, int expected) throws Exception {
+        RaytraceConfig config = parse(new TestPlugins(), "grids:\n  blocks:\n    extra-view-chunks: " + configured + "\n");
+        org.junit.jupiter.api.Assertions.assertEquals(expected, config.blockGrid().extraViewChunks());
+    }
+
     @Test
     void codeDefaultsMatchTheBundledFile() throws Exception {
         TestPlugins plugins = new TestPlugins();
@@ -65,7 +72,7 @@ class RaytraceConfigTest {
         TestPlugins plugins = new TestPlugins();
         String yaml = "worlds:\n  world:\n    hide-mobs: maybe\n    surface-buffer: 500\ngrids:\n  blocks:\n    size: abc\n    target-total-rays: 99999\n    max-scan-micros: '1500'\n  entities:\n    size: 2.5\n    max-scan-micros-per-tick: 0\nfar-sound-distance: 500\n";
         RaytraceConfig config = parse(plugins, yaml);
-        assertEquals(8, config.blockGrid().size());
+        assertEquals(8, config.blockGrid().size(), "an unreadable size falls back to the default");
         assertEquals(10_000, config.blockGrid().targetTotalRays());
         assertEquals(1_500, config.blockGrid().maxScanMicros(), "a number in quotes is still a number");
         assertEquals(3, config.entityGrid().size());

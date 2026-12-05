@@ -93,6 +93,65 @@ class NativeProtocolTest {
         assertSame(buffer, NativeProtocol.get(original, "buffer"), "the original keeps its own data");
     }
 
+    static final class Numbers {
+        private final int primitive = -98_765;
+        private final Integer boxed = 1_234_567;
+    }
+
+    static final class IdList {
+        private final int[] ids;
+
+        IdList(int... ids) {
+            this.ids = ids;
+        }
+
+        public int[] toIntArray() {
+            return ids.clone();
+        }
+    }
+
+    static final class BeanRemovePacket {
+        private final IdList ids = new IdList(3, 4);
+
+        public IdList getEntityIds() {
+            return ids;
+        }
+    }
+
+    static final class RecordStyleRemovePacket {
+        private final IdList ids = new IdList(5);
+
+        public IdList entityIds() {
+            return ids;
+        }
+    }
+
+    @Test
+    void readsIntFieldsUnboxedAndBoxedOnes() {
+        assertEquals(-98_765, NativeProtocol.getInt(new Numbers(), "primitive"));
+        assertEquals(1_234_567, NativeProtocol.getInt(new Numbers(), "boxed"));
+        assertThrows(IllegalStateException.class, () -> NativeProtocol.getInt(new Numbers(), "missing"));
+    }
+
+    @Test
+    void readsRemovedEntityIdsThroughEitherAccessor() {
+        assertArrayEquals(new int[]{3, 4}, NativeProtocol.removeEntityIds(new BeanRemovePacket()));
+        assertArrayEquals(new int[]{5}, NativeProtocol.removeEntityIds(new RecordStyleRemovePacket()));
+        assertThrows(IllegalStateException.class, () -> NativeProtocol.removeEntityIds(new NoIdPacket()));
+    }
+
+    @Test
+    void withFieldReturnsAPrivateCopyAndKeepsTheSharedOriginal() {
+        FakePacket original = new FakePacket(5, 1.0, new byte[]{1}, List.of("a"));
+        Object copy = NativeProtocol.withField(original, "blockEntitiesData", List.of("b"));
+        assertNotSame(original, copy);
+        assertEquals(List.of("b"), NativeProtocol.get(copy, "blockEntitiesData"));
+        assertEquals(List.of("a"), NativeProtocol.get(original, "blockEntitiesData"));
+        assertEquals(5, NativeProtocol.readEntityId(copy, "id"));
+        record Sealed(int value) {}
+        assertNull(NativeProtocol.withField(new Sealed(1), "value", 2));
+    }
+
     @Test
     void recordsAreNeverShallowCopied() throws Exception {
         record Sealed(int value) {}

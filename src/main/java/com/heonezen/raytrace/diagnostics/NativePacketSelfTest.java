@@ -1,5 +1,6 @@
 package com.heonezen.raytrace.diagnostics;
 
+import com.heonezen.raytrace.util.Mappings;
 import com.heonezen.raytrace.protocol.NativeProtocol;
 
 import java.lang.reflect.Array;
@@ -35,21 +36,19 @@ public final class NativePacketSelfTest {
         return List.copyOf(test.results);
     }
     private void testBlockUpdateCopy() throws ReflectiveOperationException {
-        Class<?> blockPosClass = Class.forName("net.minecraft.core.BlockPos");
+        Class<?> blockPosClass = Mappings.forName("net.minecraft.core.BlockPos");
         Object position = blockPosClass.getConstructor(int.class, int.class, int.class).newInstance(1, 2, 3);
         Object stone = blockState("STONE");
         Object deepslate = blockState("DEEPSLATE");
 
-        Class<?> packetClass = Class.forName("net.minecraft.network.protocol.game.ClientboundBlockUpdatePacket");
-        Object original = packetClass.getConstructor(blockPosClass, Class.forName("net.minecraft.world.level.block.state.BlockState")).newInstance(position, stone);
+        Class<?> packetClass = Mappings.forName("net.minecraft.network.protocol.game.ClientboundBlockUpdatePacket");
+        Object original = packetClass.getConstructor(blockPosClass, Mappings.forName("net.minecraft.world.level.block.state.BlockState")).newInstance(position, stone);
 
         Object copy = NativeProtocol.copyBlockUpdate(original, deepslate);
         boolean passed = copy != null && copy != original && NativeProtocol.get(original, "blockState") == stone && NativeProtocol.get(copy, "blockState") == deepslate && NativeProtocol.get(copy, "pos") == position;
         results.add(new Result("single block update is copied per player and the original is untouched", passed, passed ? "" : "original=" + NativeProtocol.get(original, "blockState") + ", copy=" + (copy == null ? "null" : NativeProtocol.get(copy, "blockState"))));
     }
     private void testSectionUpdateCopy() throws ReflectiveOperationException {
-        Class<?> sectionPosClass = Class.forName("net.minecraft.core.SectionPos");
-        Object sectionPos = sectionPosClass.getMethod("of", int.class, int.class, int.class).invoke(null, 0, 0, 0);
         // A full section of distinct positions: the copy rebuilds both arrays from a map, which must keep them aligned.
         short[] positions = new short[16];
         for (int i = 0; i < positions.length; i++) {
@@ -57,15 +56,19 @@ public final class NativePacketSelfTest {
         }
         Object stone = blockState("STONE");
         Object deepslate = blockState("DEEPSLATE");
-        Object states = Array.newInstance(Class.forName("net.minecraft.world.level.block.state.BlockState"), positions.length);
+        Object states = Array.newInstance(Mappings.forName("net.minecraft.world.level.block.state.BlockState"), positions.length);
         for (int i = 0; i < positions.length; i++) {
             Array.set(states, i, stone);
         }
 
-        Class<?> shortSetClass = Class.forName("it.unimi.dsi.fastutil.shorts.ShortSet");
-        Object shortSet = Class.forName("it.unimi.dsi.fastutil.shorts.ShortOpenHashSet").getConstructor(short[].class).newInstance((Object) positions);
-        Class<?> packetClass = Class.forName("net.minecraft.network.protocol.game.ClientboundSectionBlocksUpdatePacket");
-        Object original = packetClass.getConstructor(sectionPosClass, shortSetClass, states.getClass()).newInstance(sectionPos, shortSet, states);
+        // Built the way the engine builds packets; the packet keeps its own state array, which must stay untouched.
+        Object original = NativeProtocol.newSectionBlocksUpdate(0, 0, 0, positions, (Object[]) states, positions.length);
+        if (original == null) {
+            throw new NoSuchMethodException("the section block-update packet could not be built");
+        }
+        positions = (short[]) NativeProtocol.get(original, "positions");
+        states = NativeProtocol.get(original, "states");
+        Object originalStates = states;
 
         Object[] replacements = new Object[positions.length];
         for (int i = 0; i < positions.length; i += 2) {
@@ -82,7 +85,7 @@ public final class NativePacketSelfTest {
                 break;
             }
         }
-        originalUntouched = originalUntouched && NativeProtocol.get(original, "states") == states;
+        originalUntouched = originalUntouched && NativeProtocol.get(original, "states") == originalStates;
         results.add(new Result("batched block update is copied per player and the original is untouched", copyIndependent && originalUntouched, copyIndependent && originalUntouched ? "" : "copy=" + copyStates + ", original=" + Arrays.toString((Object[]) states)));
 
         Object[] otherReplacements = new Object[positions.length];
@@ -105,7 +108,7 @@ public final class NativePacketSelfTest {
         return true;
     }
     private void testRemoveEntityIds() throws ReflectiveOperationException {
-        Class<?> packetClass = Class.forName("net.minecraft.network.protocol.game.ClientboundRemoveEntitiesPacket");
+        Class<?> packetClass = Mappings.forName("net.minecraft.network.protocol.game.ClientboundRemoveEntitiesPacket");
         int[] expected = {17, 42};
         Object packet = packetClass.getConstructor(int[].class).newInstance((Object) expected);
         int[] actual = NativeProtocol.removeEntityIds(packet);
@@ -126,6 +129,6 @@ public final class NativePacketSelfTest {
     }
     private static Object blockState(String name) throws ReflectiveOperationException {
         Object block = NativeProtocol.staticField("net.minecraft.world.level.block.Blocks", name);
-        return block.getClass().getMethod("defaultBlockState").invoke(block);
+        return Mappings.method(block.getClass(), "defaultBlockState").invoke(block);
     }
 }

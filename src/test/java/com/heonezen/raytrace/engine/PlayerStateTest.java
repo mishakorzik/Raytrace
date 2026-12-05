@@ -13,7 +13,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class PlayerStateTest {
 
-    private static final GridSettings.BlockGrid GRID = new GridSettings.BlockGrid(8, 1, 2L, 1.2, 6.0, 4.0, 80_000, 2_600, 32_768, 1_000L, 6_000L);
+    private static final GridSettings.BlockGrid GRID = new GridSettings.BlockGrid(8, 1, 2L, 1.2, 6.0, 4.0, 80_000, 2_600, 32_768, 1_000L, 6_000L, 1);
     private static final int PASSES = 3;
 
     private static boolean scan(PlayerState state, double x, float yaw) {
@@ -24,6 +24,45 @@ class PlayerStateTest {
         for (int i = 0; i < count; i++) {
             state.incrementTick();
         }
+    }
+
+    @Test
+    void standingStillTheNextPassStartsWhileTheFillStillWorksAndScansStopAfterwards() {
+        PlayerState state = new PlayerState();
+        assertTrue(scan(state, 0, 0));
+        // The fill has work left, but the pass is done: the first shifted pass starts anyway.
+        state.setPendingDeferredReveals(true);
+        state.setPassComplete(true);
+        ticks(state, 2);
+        assertTrue(scan(state, 0, 0));
+        assertEquals(1, state.refinePass());
+        for (int i = 1; i < PASSES; i++) {
+            state.setPassComplete(true);
+            ticks(state, 2);
+            assertTrue(scan(state, 0, 0));
+        }
+        assertEquals(PASSES, state.refinePass());
+        // Every shifted pass done: scans go on only while the fill has work, then stop.
+        state.setPassComplete(true);
+        ticks(state, 2);
+        assertTrue(scan(state, 0, 0), "the fill still has work, so the scans go on");
+        assertEquals(PASSES, state.refinePass(), "no pass beyond the shifted ones");
+        state.setPendingDeferredReveals(false);
+        ticks(state, 2);
+        assertFalse(scan(state, 0, 0), "nothing left to do, yet the scans did not stop");
+    }
+
+    @Test
+    void deferredCellsAreKeptOnlyBriefly() {
+        PlayerState state = new PlayerState();
+        CellPos cell = new CellPos(1, 2, 3, 4);
+        state.setDeferredCells(new java.util.ArrayList<>(java.util.List.of(cell)));
+        ticks(state, 2);
+        assertEquals(java.util.List.of(cell), state.takeDeferredCells(), "a cell deferred a scan ago must still be there");
+        state.setDeferredCells(new java.util.ArrayList<>(java.util.List.of(cell)));
+        ticks(state, 11);
+        // Revealed this late, it would show what was put there since the rays saw it.
+        assertTrue(state.takeDeferredCells().isEmpty(), "a cell deferred half a second ago was still handed out");
     }
 
     @Test
@@ -191,8 +230,7 @@ class PlayerStateTest {
         assertTrue(state.hasVisibleCellsInChunk(2, 0), "a cell can reach into the next chunk");
         assertFalse(state.hasVisibleCellsInChunk(5, 0));
 
-        Set<CellPos> forgotten = state.forgetOutside(0, 0, 2);
-        assertEquals(Set.of(ring), forgotten, "only the first ring outside is handed back");
+        assertEquals(2, state.forgetOutside(0, 0, 2), "both cells outside the radius are forgotten, and nothing is handed back for re-masking");
         assertTrue(state.isCellVisible(near));
         assertFalse(state.isCellVisible(ring));
         assertFalse(state.isCellVisible(far));
@@ -217,6 +255,70 @@ class PlayerStateTest {
         assertFalse(state.shouldRefreshEntityScan(2));
         ticks(state, 2);
         assertTrue(state.shouldRefreshEntityScan(2));
+    }
+
+    @Test
+    void hiddenChangesAreBoundedAndDroppedWithTheCells() {
+        PlayerState state = new PlayerState();
+        for (int i = 0; i < 600; i++) {
+            state.noteHiddenChange(i, 10, -i);
+        }
+        assertTrue(state.hasHiddenChanges());
+        long[] into = new long[1024];
+        assertEquals(512, state.takeHiddenChanges(into));
+        assertEquals(CellPos.pack(0, 10, 0), into[0]);
+        assertEquals(CellPos.pack(511, 10, -511), into[511]);
+        assertFalse(state.hasHiddenChanges());
+        assertEquals(0, state.takeHiddenChanges(into));
+        state.noteHiddenChange(1, 2, 3);
+        state.clearVisibleCells();
+        assertFalse(state.hasHiddenChanges());
+        assertEquals(0, state.takeHiddenChanges(into));
+    }
+
+    @Test
+    void chunksSentUnmaskedBecomeKnownWhenTheBypassEnds() {
+        PlayerState state = new PlayerState();
+        state.noteUnmaskedChunk(0, 0);
+        state.noteUnmaskedChunk(1, -1);
+        state.noteUnmaskedChunk(30, 0);
+        state.noteUnmaskedChunk(2, 2);
+        state.forgetUnmaskedChunk(2, 2);
+        int version = state.cellVersion();
+        state.knowUnmaskedChunks(0, 0, 4, 8);
+        assertTrue(state.isCellVisible(0, 0, 0, 8));
+        assertTrue(state.isCellVisible(3, 40, -1, 8));
+        assertFalse(state.isCellVisible(60, 0, 0, 8), "a chunk outside the radius is not on the client");
+        assertFalse(state.isCellVisible(4, 0, 4, 8), "an unloaded chunk is not on the client");
+        assertTrue(state.cellVersion() > version);
+        state.clearVisibleCells();
+        state.knowUnmaskedChunks(0, 0, 4, 8);
+        assertFalse(state.hasVisibleCells(), "the list is used once");
+    }
+
+    @Test
+    void staleEntityVerdictsAreDroppedWhenTheScanEnds() {
+        PlayerState state = new PlayerState();
+        int scan = state.beginEntityScan();
+        state.newEntityCheck(1).scanId = scan;
+        state.newEntityCheck(2).scanId = scan - 1;
+        state.newEntityCheck(1_000_000).scanId = scan;
+        state.endEntityScan(scan);
+        assertTrue(state.entityCheck(1) != null);
+        assertTrue(state.entityCheck(2) == null);
+        assertTrue(state.entityCheck(1_000_000) != null);
+    }
+
+    @Test
+    void aRevealIsExemptForAboutOneScan() {
+        PlayerState state = new PlayerState();
+        state.beginEntityScan();
+        state.markRevealed(7);
+        assertTrue(state.recentlyRevealed(7));
+        state.beginEntityScan();
+        assertTrue(state.recentlyRevealed(7));
+        state.beginEntityScan();
+        assertFalse(state.recentlyRevealed(7));
     }
 
     @Test

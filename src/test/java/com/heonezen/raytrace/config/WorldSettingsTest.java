@@ -61,6 +61,18 @@ class WorldSettingsTest {
     }
 
     @Test
+    void terrainMaskChangesAreRecognised() {
+        WorldSettings settings = overworld();
+        assertTrue(settings.sameTerrainMask(overworld()));
+        assertTrue(settings.sameTerrainMask(new WorldSettings(true, List.of(new LayerBand(128, Material.STONE), new LayerBand(0, Material.DEEPSLATE)), false, false, 4)), "entity switches do not change the terrain");
+        assertFalse(settings.sameTerrainMask(new WorldSettings(true, List.of(new LayerBand(128, Material.STONE)), true, true, 4)));
+        assertFalse(settings.sameTerrainMask(new WorldSettings(true, List.of(new LayerBand(0, Material.DEEPSLATE), new LayerBand(128, Material.STONE)), true, true, 2)));
+        assertFalse(settings.sameTerrainMask(new WorldSettings(false, List.of(new LayerBand(0, Material.DEEPSLATE), new LayerBand(128, Material.STONE)), true, true, 4)));
+        assertTrue(new WorldSettings(false, List.of(), true, true, 4).sameTerrainMask(new WorldSettings(true, List.of(), false, false, 8)), "neither masks terrain");
+        assertFalse(settings.sameTerrainMask(null));
+    }
+
+    @Test
     void noLayersMeansNoTerrainMasking() {
         WorldSettings settings = new WorldSettings(true, List.of(), true, true, 4);
         assertFalse(settings.terrainMaskingEnabled());

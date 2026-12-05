@@ -46,6 +46,41 @@ class RayPlanTest {
         assertTrue(plan.yawStep() > 0 && plan.pitchStep() > 0);
     }
 
+    @ParameterizedTest(name = "grid {0}, {1} rays")
+    @CsvSource({"4, 5250", "8, 2800"})
+    void anySixthOfThePatternLooksEveryWay(int grid, int target) {
+        RaytraceEngine.RayPlan plan = engine(target).rayPlan(grid, 160);
+        // The front part comes first: every ray in it is inside the cone a moving player's scans sweep first, and it is about the
+        // share of all directions that the cone covers.
+        double limit = Math.cos(Math.toRadians(RaytraceEngine.FRONT_CONE_DEGREES));
+        int front = plan.frontCount();
+        for (int i = 0; i < front; i++) {
+            assertTrue(plan.zs()[i] >= limit - 1.0e-6, "ray " + i + " of the front part points outside the cone");
+        }
+        for (int i = front; i < plan.count(); i++) {
+            assertTrue(plan.zs()[i] < limit, "ray " + i + " is in the cone but not in the front part");
+        }
+        assertTrue(front > plan.count() / 20 && front < plan.count() / 3, "front part of " + front + " rays out of " + plan.count());
+        // The rest: a scan cut short casts a run of it, which must cover all directions coarsely.
+        int rest = plan.count() - front;
+        int run = rest / 6;
+        for (int start = front; start + run <= plan.count(); start += run) {
+            boolean[] quadrant = new boolean[4];
+            boolean up = false;
+            boolean down = false;
+            for (int index = start; index < start + run; index++) {
+                double x = plan.xs()[index];
+                double z = plan.zs()[index];
+                if (Math.abs(plan.ys()[index]) < 0.9) {
+                    quadrant[(x >= 0 ? 1 : 0) + (z >= 0 ? 2 : 0)] = true;
+                }
+                up |= plan.ys()[index] > 0.5;
+                down |= plan.ys()[index] < -0.5;
+            }
+            assertTrue(quadrant[0] && quadrant[1] && quadrant[2] && quadrant[3] && up && down, "rays " + start + "-" + (start + run) + " leave a direction out");
+        }
+    }
+
     @ParameterizedTest(name = "radius {0}")
     @CsvSource({"64", "176", "512"})
     void sameSettingsReuseTheCachedPlan(int radius) {

@@ -1,5 +1,6 @@
 package com.heonezen.raytrace.engine;
 
+import com.heonezen.raytrace.util.Mappings;
 import com.heonezen.raytrace.config.WorldSettings;
 import com.heonezen.raytrace.util.NmsBlockReader;
 import org.bukkit.Chunk;
@@ -7,6 +8,9 @@ import org.bukkit.HeightMap;
 import org.bukkit.Material;
 import org.bukkit.World;
 
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
 import java.lang.reflect.Method;
 import java.util.Arrays;
 import java.util.Map;
@@ -17,18 +21,39 @@ import java.util.function.Predicate;
 // Lowers the configured masking ceiling to each column's real surface.
 public final class SurfaceHeights {
 
+    // A surface height that could not be read.
+    static final int UNKNOWN = Integer.MIN_VALUE;
+
     // Surface materials treated as soil: the walkable layer that stays real under the surface buffer.
-    private static final Set<Material> SOFT_SURFACE_BLOCKS = Set.of(Material.DIRT, Material.GRASS_BLOCK, Material.PODZOL, Material.MYCELIUM, Material.COARSE_DIRT, Material.ROOTED_DIRT, Material.MUD, Material.SAND, Material.RED_SAND, Material.GRAVEL, Material.CLAY, Material.SNOW, Material.SNOW_BLOCK, Material.ICE, Material.PACKED_ICE, Material.BLUE_ICE, Material.MAGMA_BLOCK, Material.SOUL_SAND, Material.SOUL_SOIL);
+    // Listed by name: MUD and the mangrove blocks do not exist before 1.19.
+    private static final Set<Material> SOFT_SURFACE_BLOCKS = materials("DIRT", "GRASS_BLOCK", "PODZOL", "MYCELIUM", "COARSE_DIRT", "ROOTED_DIRT", "MUD", "SAND", "RED_SAND", "GRAVEL", "CLAY", "SNOW", "SNOW_BLOCK", "ICE", "PACKED_ICE", "BLUE_ICE", "MAGMA_BLOCK", "SOUL_SAND", "SOUL_SOIL");
+    private static final Set<Material> WOODY_BLOCKS = materials("BAMBOO", "BAMBOO_BLOCK", "MANGROVE_ROOTS", "MUDDY_MANGROVE_ROOTS", "MUSHROOM_STEM", "CACTUS");
 
     private SurfaceHeights() {}
 
-    // Whether a surface block is wood rather than terrain.
-    private static boolean isWoody(Material material) {
-        if (material == null) {
-            return false;
+    // The materials of these names that this server has.
+    private static Set<Material> materials(String... names) {
+        Set<Material> result = java.util.EnumSet.noneOf(Material.class);
+        for (String name : names) {
+            Material material = Material.getMaterial(name);
+            if (material != null) {
+                result.add(material);
+            }
         }
-        String name = material.name();
-        return name.endsWith("_LOG") || name.endsWith("_WOOD") || name.endsWith("_STEM") || name.endsWith("_HYPHAE") || material == Material.BAMBOO || material == Material.BAMBOO_BLOCK || material == Material.MANGROVE_ROOTS || material == Material.MUDDY_MANGROVE_ROOTS || material == Material.MUSHROOM_STEM || material == Material.CACTUS;
+        return result;
+    }
+
+    // Wood and leaves per material ordinal, worked out once from the names instead of on every call.
+    private static final boolean[] VEGETATION = vegetationTable();
+
+    private static boolean[] vegetationTable() {
+        Material[] all = Material.values();
+        boolean[] table = new boolean[all.length];
+        for (Material material : all) {
+            String name = material.name();
+            table[material.ordinal()] = name.endsWith("_LOG") || name.endsWith("_WOOD") || name.endsWith("_STEM") || name.endsWith("_HYPHAE") || name.endsWith("_LEAVES") || WOODY_BLOCKS.contains(material);
+        }
+        return table;
     }
 
     // Hard cutoff for one column.
@@ -42,13 +67,14 @@ public final class SurfaceHeights {
         int chunkZ = z >> 4;
         Object chunk = Nms.chunkAt(world, chunkX, chunkZ);
         if (chunk != null) {
-            Integer surfaceY = Nms.surfaceY(chunk, world, x & 15, z & 15);
-            if (surfaceY == null) {
+            int surfaceY = Nms.surfaceY(chunk, world, x & 15, z & 15);
+            if (surfaceY == UNKNOWN) {
                 return configuredCeiling;
             }
             return resolveHardCeiling(configuredCeiling, minY, surfaceY);
         }
-        if (!world.isChunkLoaded(chunkX, chunkZ)) {
+        // Another region's chunk (Folia) is not readable through Bukkit here: the flat ceiling hides everything below it.
+        if (!com.heonezen.raytrace.compat.Scheduling.ownsChunk(world, chunkX, chunkZ) || !world.isChunkLoaded(chunkX, chunkZ)) {
             return configuredCeiling;
         }
         try {
@@ -56,6 +82,49 @@ public final class SurfaceHeights {
         } catch (RuntimeException exception) {
             return configuredCeiling;
         }
+    }
+
+    public static long columnCeilings(World world, WorldSettings worldSettings, int x, int z) {
+        int configuredCeiling = Math.min(worldSettings.maskCeilingY(), world.getMaxHeight());
+        int minY = world.getMinHeight();
+        int surfaceBuffer = worldSettings.surfaceBuffer();
+        if (configuredCeiling <= minY || surfaceBuffer < 0) {
+            return packCeilings(configuredCeiling, configuredCeiling);
+        }
+        int chunkX = x >> 4;
+        int chunkZ = z >> 4;
+        Object chunk = Nms.chunkAt(world, chunkX, chunkZ);
+        if (chunk != null) {
+            int surfaceY = Nms.surfaceY(chunk, world, x & 15, z & 15);
+            if (surfaceY == UNKNOWN) {
+                return packCeilings(configuredCeiling, configuredCeiling);
+            }
+            return packCeilings(resolveCeiling(configuredCeiling, minY, surfaceBuffer, chunk, x & 15, z & 15, surfaceY), resolveHardCeiling(configuredCeiling, minY, surfaceY));
+        }
+        if (!com.heonezen.raytrace.compat.Scheduling.ownsChunk(world, chunkX, chunkZ) || !world.isChunkLoaded(chunkX, chunkZ)) {
+            return packCeilings(configuredCeiling, configuredCeiling);
+        }
+        int surfaceY;
+        try {
+            surfaceY = world.getHighestBlockYAt(x, z, HeightMap.MOTION_BLOCKING_NO_LEAVES);
+        } catch (RuntimeException exception) {
+            return packCeilings(configuredCeiling, configuredCeiling);
+        }
+        int hard = resolveHardCeiling(configuredCeiling, minY, surfaceY);
+        int soil = surfaceY < minY ? hard : resolveCeiling(configuredCeiling, minY, surfaceBuffer, () -> isSoftSurface(world, chunkX, chunkZ, x, surfaceY, z), surfaceY);
+        return packCeilings(Math.min(soil, hard), hard);
+    }
+
+    public static long packCeilings(int soil, int hard) {
+        return ((long) soil << 32) | (hard & 0xFFFFFFFFL);
+    }
+
+    public static int soilOf(long packed) {
+        return (int) (packed >> 32);
+    }
+
+    public static int hardOf(long packed) {
+        return (int) packed;
     }
 
     // Masking ceiling for one column: the Y at and above which nothing is masked.
@@ -78,16 +147,17 @@ public final class SurfaceHeights {
         // Fast path: the loaded chunk's primed height map.
         Object chunk = Nms.chunkAt(world, chunkX, chunkZ);
         if (chunk != null) {
-            Integer surfaceY = Nms.surfaceY(chunk, world, localX, localZ);
-            if (surfaceY == null) {
+            int surfaceY = Nms.surfaceY(chunk, world, localX, localZ);
+            if (surfaceY == UNKNOWN) {
                 // Unreadable surface: stay flat, which never exposes a block.
                 return configuredCeiling;
             }
             return resolveCeiling(configuredCeiling, minY, surfaceBuffer, chunk, localX, localZ, surfaceY);
         }
 
-        if (!world.isChunkLoaded(chunkX, chunkZ)) {
-            // Never force-load a chunk just to measure it; an unloaded chunk is not on screen, so the flat ceiling is safe.
+        if (!com.heonezen.raytrace.compat.Scheduling.ownsChunk(world, chunkX, chunkZ) || !world.isChunkLoaded(chunkX, chunkZ)) {
+            // Never force-load a chunk just to measure it; an unloaded chunk is not on screen, and another region's chunk
+            // (Folia) is not readable here, so the flat ceiling is safe.
             return configuredCeiling;
         }
 
@@ -171,10 +241,11 @@ public final class SurfaceHeights {
             return new ChunkCeilings(ceilings, oreCeilings, false);
         }
         boolean readAny = false;
+        boolean primed = Nms.isPrimed(chunk);
         for (int x = 0; x < 16; x++) {
             for (int z = 0; z < 16; z++) {
-                Integer surfaceY = Nms.surfaceY(chunk, world, x, z);
-                if (surfaceY == null) {
+                int surfaceY = Nms.surfaceY(chunk, world, x, z, primed);
+                if (surfaceY == UNKNOWN) {
                     continue;
                 }
                 readAny = true;
@@ -256,13 +327,8 @@ public final class SurfaceHeights {
         private static final Method GET_CHUNK_AT_IF_LOADED;
         private static final Object MOTION_BLOCKING_NO_LEAVES;
         private static final Object OCEAN_FLOOR;
-        private static final Method HAS_PRIMED_HEIGHTMAP;
-        private static final Method GET_HEIGHT;
         private static final Method GET_BLOCK_STATE;
         private static final Method GET_BUKKIT_MATERIAL;
-        private static final Method GET_FLUID_STATE;
-        private static final Method FLUID_IS_EMPTY;
-        private static final Method CAN_OCCLUDE;
         private static final Predicate<Object> SURFACE_PREDICATE;
         private static final Predicate<Object> OCEAN_FLOOR_PREDICATE;
         private static final boolean AVAILABLE;
@@ -284,24 +350,24 @@ public final class SurfaceHeights {
             Predicate<Object> surfacePredicate = null;
             Predicate<Object> oceanFloorPredicate = null;
             try {
-                Class<?> levelClass = Class.forName("net.minecraft.server.level.ServerLevel");
-                chunkSource = levelClass.getMethod("getChunkSource");
-                Class<?> sourceClass = Class.forName("net.minecraft.server.level.ServerChunkCache");
-                chunkAt = sourceClass.getMethod("getChunkAtIfLoadedImmediately", int.class, int.class);
-                heightmapTypes = Class.forName("net.minecraft.world.level.levelgen.Heightmap$Types");
-                motionBlocking = heightmapTypes.getField("MOTION_BLOCKING_NO_LEAVES").get(null);
-                Class<?> chunkClass = Class.forName("net.minecraft.world.level.chunk.LevelChunk");
-                hasPrimed = chunkClass.getMethod("hasPrimedHeightmap", heightmapTypes);
-                getHeight = chunkClass.getMethod("getHeight", heightmapTypes, int.class, int.class);
-                getBlockState = chunkClass.getMethod("getBlockState", int.class, int.class, int.class);
-                Class<?> stateClass = Class.forName("net.minecraft.world.level.block.state.BlockState");
+                Class<?> levelClass = Mappings.forName("net.minecraft.server.level.ServerLevel");
+                chunkSource = Mappings.method(levelClass, "getChunkSource");
+                Class<?> sourceClass = Mappings.forName("net.minecraft.server.level.ServerChunkCache");
+                chunkAt = Mappings.method(sourceClass, "getChunkAtIfLoadedImmediately", int.class, int.class);
+                heightmapTypes = Mappings.forName("net.minecraft.world.level.levelgen.Heightmap$Types");
+                motionBlocking = Mappings.field(heightmapTypes, "MOTION_BLOCKING_NO_LEAVES").get(null);
+                Class<?> chunkClass = Mappings.forName("net.minecraft.world.level.chunk.LevelChunk");
+                hasPrimed = Mappings.method(chunkClass, "hasPrimedHeightmap", heightmapTypes);
+                getHeight = Mappings.method(chunkClass, "getHeight", heightmapTypes, int.class, int.class);
+                getBlockState = Mappings.method(chunkClass, "getBlockState", int.class, int.class, int.class);
+                Class<?> stateClass = Mappings.forName("net.minecraft.world.level.block.state.BlockState");
                 try {
-                    getMaterial = stateClass.getMethod("getBukkitMaterial");
+                    getMaterial = Mappings.method(stateClass, "getBukkitMaterial");
                 } catch (NoSuchMethodException ignored) {
                     // No Paper material accessor: treat the surface as soil (safe, nothing buried exposed).
                 }
                 try {
-                    Object predicate = heightmapTypes.getMethod("isOpaque").invoke(motionBlocking);
+                    Object predicate = Mappings.method(heightmapTypes, "isOpaque").invoke(motionBlocking);
                     if (predicate instanceof Predicate<?> value) {
                         @SuppressWarnings("unchecked")
                         Predicate<Object> cast = (Predicate<Object>) value;
@@ -312,8 +378,8 @@ public final class SurfaceHeights {
                 }
                 try {
                     // MOTION_BLOCKING_NO_LEAVES counts fluids and would report the water surface; OCEAN_FLOOR ignores fluids and gives the seabed.
-                    oceanFloorType = heightmapTypes.getField("OCEAN_FLOOR").get(null);
-                    Object predicate = heightmapTypes.getMethod("isOpaque").invoke(oceanFloorType);
+                    oceanFloorType = Mappings.field(heightmapTypes, "OCEAN_FLOOR").get(null);
+                    Object predicate = Mappings.method(heightmapTypes, "isOpaque").invoke(oceanFloorType);
                     if (predicate instanceof Predicate<?> value) {
                         @SuppressWarnings("unchecked")
                         Predicate<Object> cast = (Predicate<Object>) value;
@@ -323,14 +389,14 @@ public final class SurfaceHeights {
                     // Without it, fluid columns keep their height-map surface.
                 }
                 try {
-                    getFluidState = stateClass.getMethod("getFluidState");
-                    Class<?> fluidState = Class.forName("net.minecraft.world.level.material.FluidState");
-                    fluidIsEmpty = fluidState.getMethod("isEmpty");
+                    getFluidState = Mappings.method(stateClass, "getFluidState");
+                    Class<?> fluidState = Mappings.forName("net.minecraft.world.level.material.FluidState");
+                    fluidIsEmpty = Mappings.method(fluidState, "isEmpty");
                 } catch (Throwable ignored) {
                     // The material fallback below still recognises water and lava.
                 }
                 try {
-                    canOcclude = stateClass.getMethod("canOcclude");
+                    canOcclude = Mappings.method(stateClass, "canOcclude");
                 } catch (NoSuchMethodException ignored) {
                     // Optional; only used to tell open fluid from a waterlogged solid surface.
                 }
@@ -341,17 +407,40 @@ public final class SurfaceHeights {
             GET_CHUNK_AT_IF_LOADED = chunkAt;
             MOTION_BLOCKING_NO_LEAVES = motionBlocking;
             OCEAN_FLOOR = oceanFloorType;
-            HAS_PRIMED_HEIGHTMAP = hasPrimed;
-            GET_HEIGHT = getHeight;
             GET_BLOCK_STATE = getBlockState;
             GET_BUKKIT_MATERIAL = getMaterial;
-            GET_FLUID_STATE = getFluidState;
-            FLUID_IS_EMPTY = fluidIsEmpty;
-            CAN_OCCLUDE = canOcclude;
             SURFACE_PREDICATE = surfacePredicate;
             OCEAN_FLOOR_PREDICATE = oceanFloorPredicate;
-            AVAILABLE = chunkSource != null && chunkAt != null && heightmapTypes != null && motionBlocking != null && hasPrimed != null && getHeight != null && getBlockState != null;
+            MethodHandle primedHandle = null;
+            MethodHandle heightHandle = null;
+            MethodHandle fluidHandle = null;
+            MethodHandle fluidEmptyHandle = null;
+            MethodHandle occludeHandle = null;
+            try {
+                // Exact-typed handles: no argument array and no boxing per call, unlike Method.invoke.
+                MethodHandles.Lookup lookup = MethodHandles.publicLookup();
+                primedHandle = hasPrimed == null ? null : lookup.unreflect(hasPrimed).asType(MethodType.methodType(boolean.class, Object.class, Object.class));
+                heightHandle = getHeight == null ? null : lookup.unreflect(getHeight).asType(MethodType.methodType(int.class, Object.class, Object.class, int.class, int.class));
+                fluidHandle = getFluidState == null ? null : lookup.unreflect(getFluidState).asType(MethodType.methodType(Object.class, Object.class));
+                fluidEmptyHandle = fluidIsEmpty == null ? null : lookup.unreflect(fluidIsEmpty).asType(MethodType.methodType(boolean.class, Object.class));
+                occludeHandle = canOcclude == null ? null : lookup.unreflect(canOcclude).asType(MethodType.methodType(boolean.class, Object.class));
+            } catch (Throwable ignored) {
+                primedHandle = null;
+                heightHandle = null;
+            }
+            PRIMED = primedHandle;
+            HEIGHT = heightHandle;
+            FLUID = fluidHandle;
+            FLUID_EMPTY = fluidEmptyHandle;
+            OCCLUDES = occludeHandle;
+            AVAILABLE = chunkSource != null && chunkAt != null && heightmapTypes != null && motionBlocking != null && primedHandle != null && heightHandle != null && getBlockState != null;
         }
+
+        private static final MethodHandle PRIMED;
+        private static final MethodHandle HEIGHT;
+        private static final MethodHandle FLUID;
+        private static final MethodHandle FLUID_EMPTY;
+        private static final MethodHandle OCCLUDES;
 
         private Nms() {}
 
@@ -366,7 +455,7 @@ public final class SurfaceHeights {
             try {
                 Method getHandle = GET_HANDLE.computeIfAbsent(world.getClass(), type -> {
                     try {
-                        return type.getMethod("getHandle");
+                        return Mappings.method(type, "getHandle");
                     } catch (ReflectiveOperationException exception) {
                         return null;
                     }
@@ -385,61 +474,62 @@ public final class SurfaceHeights {
             }
         }
 
-        // Whether the motion-blocking height map is primed, or null on failure.
-        static Boolean hasPrimedHeightmap(Object chunk) {
-            return hasPrimedHeightmap(chunk, MOTION_BLOCKING_NO_LEAVES);
-        }
-
-        private static Boolean hasPrimedHeightmap(Object chunk, Object type) {
+        // Whether a height map of this chunk is primed; false on failure.
+        static boolean isPrimed(Object chunk, Object type) {
             if (!AVAILABLE || type == null) {
-                return null;
+                return false;
             }
             try {
-                return (Boolean) HAS_PRIMED_HEIGHTMAP.invoke(chunk, type);
+                return (boolean) PRIMED.invokeExact(chunk, type);
             } catch (Throwable throwable) {
-                return null;
+                return false;
             }
         }
 
-        // Motion-blocking height of one column.
-        static Integer heightAtPrimed(Object chunk, int x, int z) {
-            return heightAtPrimed(chunk, x, z, MOTION_BLOCKING_NO_LEAVES);
+        // Whether the motion-blocking height map is primed.
+        static boolean isPrimed(Object chunk) {
+            return isPrimed(chunk, MOTION_BLOCKING_NO_LEAVES);
         }
 
-        // Height-map Y of one column; the caller must have checked priming first.
-        private static Integer heightAtPrimed(Object chunk, int x, int z, Object type) {
+        // Height-map Y of one column, or UNKNOWN; the caller must have checked priming first.
+        private static int heightAtPrimed(Object chunk, int x, int z, Object type) {
             if (!AVAILABLE || type == null) {
-                return null;
+                return UNKNOWN;
             }
             try {
-                return (Integer) GET_HEIGHT.invoke(chunk, type, x, z);
+                return (int) HEIGHT.invokeExact(chunk, type, x, z);
             } catch (Throwable throwable) {
-                return null;
+                return UNKNOWN;
             }
         }
 
-        // Primed OCEAN_FLOOR height of one column, or null if unavailable.
-        private static Integer oceanFloorAt(Object chunk, int x, int z) {
-            if (OCEAN_FLOOR == null || !Boolean.TRUE.equals(hasPrimedHeightmap(chunk, OCEAN_FLOOR))) {
-                return null;
+        // Primed OCEAN_FLOOR height of one column, or UNKNOWN.
+        private static int oceanFloorAt(Object chunk, int x, int z) {
+            if (OCEAN_FLOOR == null || !isPrimed(chunk, OCEAN_FLOOR)) {
+                return UNKNOWN;
             }
             return heightAtPrimed(chunk, x, z, OCEAN_FLOOR);
         }
 
-        // Real terrain surface of one column: the primed height map, otherwise a direct block scan.
-        static Integer surfaceY(Object chunk, World world, int x, int z) {
+        // Real terrain surface of one column, or UNKNOWN: the primed height map, otherwise a direct block scan.
+        static int surfaceY(Object chunk, World world, int x, int z) {
+            return AVAILABLE ? surfaceY(chunk, world, x, z, isPrimed(chunk)) : UNKNOWN;
+        }
+
+        // The same, with the priming of the motion-blocking map already known (it is the same for every column of a chunk).
+        static int surfaceY(Object chunk, World world, int x, int z, boolean primed) {
             if (!AVAILABLE) {
-                return null;
+                return UNKNOWN;
             }
-            if (Boolean.TRUE.equals(hasPrimedHeightmap(chunk))) {
-                Integer height = heightAtPrimed(chunk, x, z);
-                if (height != null) {
+            if (primed) {
+                int height = heightAtPrimed(chunk, x, z, MOTION_BLOCKING_NO_LEAVES);
+                if (height != UNKNOWN) {
                     return adjustSurface(chunk, world, x, z, height);
                 }
             }
             Predicate<Object> predicate = SURFACE_PREDICATE;
             if (predicate == null) {
-                return null;
+                return UNKNOWN;
             }
             try {
                 int minY = world.getMinHeight();
@@ -452,12 +542,12 @@ public final class SurfaceHeights {
                 // Void column, not surface at minY.
                 return minY - 1;
             } catch (Throwable throwable) {
-                return null;
+                return UNKNOWN;
             }
         }
 
         // Resolves a height-map surface to real terrain: through vegetation first, then through fluid or an ice cap to the floor.
-        static Integer adjustSurface(Object chunk, World world, int x, int z, int surfaceY) {
+        static int adjustSurface(Object chunk, World world, int x, int z, int surfaceY) {
             return adjustForFluids(chunk, world, x, z, adjustForVegetation(chunk, world, x, z, surfaceY));
         }
 
@@ -492,11 +582,11 @@ public final class SurfaceHeights {
         }
 
         private static boolean isVegetation(Material material) {
-            return isWoody(material) || (material != null && material.name().endsWith("_LEAVES"));
+            return material != null && VEGETATION[material.ordinal()];
         }
 
         // Turns a fluid or ice-capped surface into the seabed below it, scanning with the OCEAN_FLOOR predicate, which ignores fluids.
-        static Integer adjustForFluids(Object chunk, World world, int x, int z, int surfaceY) {
+        static int adjustForFluids(Object chunk, World world, int x, int z, int surfaceY) {
             if (chunk == null || surfaceY < world.getMinHeight()) {
                 return surfaceY;
             }
@@ -510,8 +600,8 @@ public final class SurfaceHeights {
                 }
                 // With an ice or snow cap OCEAN_FLOOR returns the cap, not the seabed, so only use it for open fluid.
                 if (openFluid) {
-                    Integer floorHeight = oceanFloorAt(chunk, x, z);
-                    if (floorHeight != null) {
+                    int floorHeight = oceanFloorAt(chunk, x, z);
+                    if (floorHeight != UNKNOWN) {
                         if (floorHeight < minY) {
                             return minY - 1;
                         }
@@ -553,25 +643,25 @@ public final class SurfaceHeights {
         }
 
         private static boolean isOccludingAt(Object chunk, int x, int y, int z) {
-            if (CAN_OCCLUDE == null) {
+            if (OCCLUDES == null) {
                 // Unknown shape: treat as solid; fluid below still marks open water.
                 return true;
             }
             try {
                 Object state = stateAt(chunk, x, y, z);
-                return state != null && Boolean.TRUE.equals(CAN_OCCLUDE.invoke(state));
+                return state != null && (boolean) OCCLUDES.invokeExact(state);
             } catch (Throwable throwable) {
                 return true;
             }
         }
 
         private static boolean isFluidAt(Object chunk, int x, int y, int z) {
-            if (GET_FLUID_STATE != null && FLUID_IS_EMPTY != null) {
+            if (FLUID != null && FLUID_EMPTY != null) {
                 try {
                     Object state = stateAt(chunk, x, y, z);
                     if (state != null) {
-                        Object fluid = GET_FLUID_STATE.invoke(state);
-                        return fluid != null && !Boolean.TRUE.equals(FLUID_IS_EMPTY.invoke(fluid));
+                        Object fluid = (Object) FLUID.invokeExact(state);
+                        return fluid != null && !(boolean) FLUID_EMPTY.invokeExact(fluid);
                     }
                 } catch (Throwable ignored) {
                     // Fall through to the material test.
@@ -651,12 +741,12 @@ public final class SurfaceHeights {
             Object motionBlocking = null;
             int indexMode = -1;
             try {
-                Class<?> dataClass = Class.forName("net.minecraft.network.protocol.game.ClientboundLevelChunkPacketData");
-                getHeightmaps = dataClass.getMethod("getHeightmaps");
-                Class<?> types = Class.forName("net.minecraft.world.level.levelgen.Heightmap$Types");
-                motionBlocking = types.getField("MOTION_BLOCKING_NO_LEAVES").get(null);
-                Class<?> heightmap = Class.forName("net.minecraft.world.level.levelgen.Heightmap");
-                Method getIndex = heightmap.getDeclaredMethod("getIndex", int.class, int.class);
+                Class<?> dataClass = Mappings.forName("net.minecraft.network.protocol.game.ClientboundLevelChunkPacketData");
+                getHeightmaps = Mappings.method(dataClass, "getHeightmaps");
+                Class<?> types = Mappings.forName("net.minecraft.world.level.levelgen.Heightmap$Types");
+                motionBlocking = Mappings.field(types, "MOTION_BLOCKING_NO_LEAVES").get(null);
+                Class<?> heightmap = Mappings.forName("net.minecraft.world.level.levelgen.Heightmap");
+                Method getIndex = Mappings.declaredMethod(heightmap, "getIndex", int.class, int.class);
                 getIndex.setAccessible(true);
                 int oneZero = (Integer) getIndex.invoke(null, 1, 0);
                 int zeroOne = (Integer) getIndex.invoke(null, 0, 1);

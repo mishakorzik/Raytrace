@@ -1,7 +1,7 @@
 # Raytrace
 
 Raytrace is a self-contained packet-level anti-ESP and anti-freecam plugin for **Paper, Folia
-and Canvas 1.21.4+ / 26.x**. It does not add blocks, commands for players, or dependencies; it
+and Canvas 1.18 - 1.21.x / 26.x**. It does not add blocks, commands for players, or dependencies; it
 rewrites the packets already sent to each client.
 
 > **New here?** Check out the [wiki](https://github.com/mishakorzik/Raytrace/wiki) -
@@ -34,8 +34,12 @@ rewrites the packets already sent to each client.
 
 ## Compatibility
 
-- Paper, Folia or forks **1.21.4+ / 26.x**.
-- Java 21+; Canvas 26.x needs Java 25.
+- Paper or forks **1.18 - 1.21.x / 26.x**, Folia and Canvas wherever they exist. One jar for all
+  of them: on 1.20.4 and older the server's own name mappings translate internal names at
+  startup, and without Folia's region schedulers the Bukkit scheduler is used.
+- Java 17+ (whatever the server itself needs: 1.20.5+ needs Java 21, 26.x needs Java 25).
+- Features a server version does not have are skipped (for example the locator bar before
+  1.21.6). The startup self-checks report anything that did not resolve.
 - No other plugin, library or protocol library is required. The built jar is plain and
   self-contained.
 
@@ -44,11 +48,42 @@ rewrites the packets already sent to each client.
 | Command | Permission | Purpose |
 | --- | --- | --- |
 | `/raytrace reload` | `raytrace.admin` | Reload `config.yml`, clear caches and rescan players. |
+| `/raytrace why <player> <x> <y> <z>` | `raytrace.admin` | Show why the block at `x y z` is real or fake for that player. |
 
+- `/rt` is a short alias for `/raytrace`.
 - `raytrace.bypass` is **not granted to operators by default**. Players with it bypass masking.
 - Spectators are exempt automatically.
 - `hide-effects: true` controls particles, animations and minor sounds.
 - Block updates are always kept consistent with the terrain mask, regardless of `hide-effects`.
+
+### Diagnosing a block
+
+`/raytrace why` helps when a player reports a fake block in plain sight (a ghost block) or a real
+block that should be hidden. It works from the console as well. The player must be online and the
+block within 512 blocks of their eye on every axis. The answer is one line, for example:
+
+```
+cell 15,-2,-43 real=false hiddenTerrain=true allAir=false dist=23.4 centreSeen=false fillQueue=false retryDue=false neighbours[fm- fm- fm- Ra- fm- fm- ] chunkLoaded=true packetMask=58/66 revealTop=66
+```
+
+- `cell` - the terrain cell holding the block (block coordinates divided by `grids.blocks.size`).
+- `real` - the player has earned the cell and gets its real blocks.
+- `hiddenTerrain` - the cell overlaps masked terrain of a loaded chunk. `false` means nothing in
+  it is faked, so `real` does not matter.
+- `allAir` - every block of the cell is air.
+- `dist` - distance from the player's eye to the cell centre, in blocks.
+- `centreSeen` - the eye sees the cell centre through at most `grids.blocks.occlusion-grace-blocks`
+  solid blocks.
+- `fillQueue` / `retryDue` - the open-air fill has cells queued for the player / remembered cells
+  are due for another try.
+- `neighbours[...]` - the six face neighbours in the order -X, +X, -Y, +Y, -Z, +Z, three letters
+  each: `R` real or `f` fake for the player, `a` all air or `m` not, `+` if the open-air fill can
+  reveal this cell from that neighbour right now, `-` if not.
+- `chunkLoaded` - the chunk holding the block is loaded.
+- `packetMask` - the cutoffs chunk packets use in this column, as `soil/hard`: everything below
+  `soil` is sent fake, between `soil` and `hard` only ores, containers and other valuables are.
+  `-` when the chunk has no cached cutoffs.
+- `revealTop` - the column's current hard cutoff: an earned cell sends real blocks at least up to it.
 
 ## How the mask is built
 

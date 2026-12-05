@@ -45,16 +45,16 @@ public final class RaytraceConfig {
     private volatile double farSoundDistance = 48.0;
     private volatile String[] importantSounds = DEFAULT_IMPORTANT_SOUNDS.toArray(new String[0]);
     // Scan limits; config.yml explains each of them.
-    private static final int DEFAULT_MAX_STEPS = 80_000;
-    private static final int DEFAULT_TARGET_RAYS = 2_600;
-    private static final int DEFAULT_MAX_REVEALED = 32_768;
-    private static final long DEFAULT_SCAN_MICROS = 1_000L;
-    private static final long DEFAULT_SCAN_MICROS_PER_TICK = 6_000L;
+    private static final int DEFAULT_MAX_STEPS = 170_000;
+    private static final int DEFAULT_TARGET_RAYS = 2_800;
+    private static final int DEFAULT_MAX_REVEALED = 65_536;
+    private static final long DEFAULT_SCAN_MICROS = 2_000L;
+    private static final long DEFAULT_SCAN_MICROS_PER_TICK = 9_000L;
     private static final long DEFAULT_ENTITY_SCAN_MICROS = 500L;
     private static final long DEFAULT_ENTITY_SCAN_MICROS_PER_TICK = 4_000L;
 
     private volatile boolean hideLocatorPositions = true;
-    private volatile GridSettings grids = new GridSettings(new GridSettings.BlockGrid(8, 1, 2L, 1.2, 6.0, 4.0, DEFAULT_MAX_STEPS, DEFAULT_TARGET_RAYS, DEFAULT_MAX_REVEALED, DEFAULT_SCAN_MICROS, DEFAULT_SCAN_MICROS_PER_TICK), new GridSettings.EntityGrid(4, 2L, 128.0, 1, DEFAULT_ENTITY_SCAN_MICROS, DEFAULT_ENTITY_SCAN_MICROS_PER_TICK));
+    private volatile GridSettings grids = new GridSettings(new GridSettings.BlockGrid(DEFAULT_BLOCK_GRID_SIZE, 1, 2L, 1.2, 6.0, 4.0, DEFAULT_MAX_STEPS, DEFAULT_TARGET_RAYS, DEFAULT_MAX_REVEALED, DEFAULT_SCAN_MICROS, DEFAULT_SCAN_MICROS_PER_TICK, 1), new GridSettings.EntityGrid(4, 2L, 128.0, 1, DEFAULT_ENTITY_SCAN_MICROS, DEFAULT_ENTITY_SCAN_MICROS_PER_TICK));
 
     public RaytraceConfig(Plugin plugin) {
         this.plugin = plugin;
@@ -107,7 +107,7 @@ public final class RaytraceConfig {
         String[] parsedImportantSounds = parseImportantSounds(config);
         GridSettings parsedGrids = parseGrids(config);
 
-        this.worlds = parsedWorlds;
+        this.worlds = Map.copyOf(parsedWorlds);
         this.hideEffects = parsedHideEffects;
         this.hideLocatorPositions = parsedHideLocator;
         this.farSoundDistance = parsedFarSoundDistance;
@@ -219,6 +219,7 @@ public final class RaytraceConfig {
         int maxRevealed = intSetting(blocks, b, "max-revealed-blocks-per-scan", DEFAULT_MAX_REVEALED, 4_096, 262_144);
         int scanMicros = intSetting(blocks, b, "max-scan-micros", (int) DEFAULT_SCAN_MICROS, 200, 10_000);
         int scanMicrosPerTick = intSetting(blocks, b, "max-scan-micros-per-tick", (int) DEFAULT_SCAN_MICROS_PER_TICK, 1_000, 40_000);
+        int extraViewChunks = intSetting(blocks, b, "extra-view-chunks", 1, 0, 4);
 
         int entitySize = intSetting(entities, e, "size", DEFAULT_ENTITY_GRID_SIZE, MIN_GRID_SIZE, MAX_ENTITY_GRID_SIZE);
         int entityScanTicks = intSetting(entities, e, "scan-ticks", 2, 1, 20);
@@ -227,7 +228,7 @@ public final class RaytraceConfig {
         int entityMicros = intSetting(entities, e, "max-scan-micros", (int) DEFAULT_ENTITY_SCAN_MICROS, 100, 10_000);
         int entityMicrosPerTick = intSetting(entities, e, "max-scan-micros-per-tick", (int) DEFAULT_ENTITY_SCAN_MICROS_PER_TICK, 1_000, 40_000);
 
-        GridSettings.BlockGrid blockGrid = new GridSettings.BlockGrid(blockSize, grace, blockScanTicks, moveThreshold, yawThreshold, pitchThreshold, maxSteps, targetRays, maxRevealed, scanMicros, scanMicrosPerTick);
+        GridSettings.BlockGrid blockGrid = new GridSettings.BlockGrid(blockSize, grace, blockScanTicks, moveThreshold, yawThreshold, pitchThreshold, maxSteps, targetRays, maxRevealed, scanMicros, scanMicrosPerTick, extraViewChunks);
         GridSettings.EntityGrid entityGrid = new GridSettings.EntityGrid(entitySize, entityScanTicks, scanRadius, occlusion, entityMicros, entityMicrosPerTick);
         return new GridSettings(blockGrid, entityGrid);
     }
@@ -312,6 +313,14 @@ public final class RaytraceConfig {
         return worlds.getOrDefault(world.getName(), DISABLED);
     }
 
+    public Map<String, WorldSettings> worldsSnapshot() {
+        return worlds;
+    }
+
+    public static WorldSettings settingsIn(Map<String, WorldSettings> snapshot, String worldName) {
+        return snapshot.getOrDefault(worldName, DISABLED);
+    }
+
     public boolean hideEffects() {
         return hideEffects;
     }
@@ -337,16 +346,15 @@ public final class RaytraceConfig {
         return grids.entities();
     }
 
-    public void logSummary() {
-        int enabledWorlds = (int) worlds.values().stream().filter(WorldSettings::enabled).count();
-        plugin.getLogger().log(Level.INFO, "Raytrace protection active in {0} world(s).", enabledWorlds);
-        GridSettings settings = grids;
-        plugin.getLogger().log(Level.INFO, "  grids: blocks {0} (every {1} tick(s)), entities {2}x{2} " + "(every {3} tick(s), occlusion {4})", new Object[]{settings.blocks().size(), settings.blocks().scanTicks(), settings.entities().size(), settings.entities().scanIntervalTicks(), settings.entities().occlusionBlocks()});
+    // One short line for the start-up log: the protected worlds and the grid sizes.
+    public String summary() {
+        StringBuilder names = new StringBuilder();
         for (Map.Entry<String, WorldSettings> entry : worlds.entrySet()) {
-            WorldSettings value = entry.getValue();
-            if (value.enabled()) {
-                plugin.getLogger().log(Level.INFO, "  {0}: {1}", new Object[]{entry.getKey(), value.describeLayers()});
+            if (entry.getValue().enabled()) {
+                names.append(names.length() == 0 ? "" : ", ").append(entry.getKey());
             }
         }
+        GridSettings settings = grids;
+        return "protecting " + (names.length() == 0 ? "no world" : names) + "; block cells " + settings.blocks().size() + ", entity cells " + settings.entities().size();
     }
 }

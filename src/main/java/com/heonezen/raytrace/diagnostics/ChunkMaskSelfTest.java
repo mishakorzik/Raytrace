@@ -1,5 +1,6 @@
 package com.heonezen.raytrace.diagnostics;
 
+import com.heonezen.raytrace.util.Mappings;
 import com.heonezen.raytrace.protocol.NativeProtocol;
 import com.heonezen.raytrace.util.NmsBlockReader;
 import org.bukkit.Chunk;
@@ -194,20 +195,29 @@ public final class ChunkMaskSelfTest {
     }
     // The server's own chunk object behind a Bukkit chunk.
     private static Object nmsChunk(Chunk chunk) throws Exception {
-        // CraftChunk keeps only the level and coordinates, so the chunk comes from the server's accessor.
-        Class<?> statusClass = Class.forName("net.minecraft.world.level.chunk.status.ChunkStatus");
-        Object full = statusClass.getField("FULL").get(null);
-        Object result = chunk.getClass().getMethod("getHandle", statusClass).invoke(chunk, full);
-        return result;
+        // The same accessor the engine uses; works on every version.
+        Object loaded = com.heonezen.raytrace.util.NmsBlockReader.chunkAt(chunk.getWorld(), chunk.getX(), chunk.getZ());
+        if (loaded != null) {
+            return loaded;
+        }
+        // CraftChunk.getHandle(ChunkStatus); ChunkStatus moved to ...chunk.status in 1.20.5.
+        Class<?> statusClass;
+        try {
+            statusClass = Mappings.forName("net.minecraft.world.level.chunk.status.ChunkStatus");
+        } catch (ClassNotFoundException older) {
+            statusClass = Mappings.forName("net.minecraft.world.level.chunk.ChunkStatus");
+        }
+        Object full = Mappings.field(statusClass, "FULL").get(null);
+        return Mappings.method(chunk.getClass(), "getHandle", statusClass).invoke(chunk, full);
     }
     // The chunk snapshot exactly as the server sends it to a client.
     private static byte[] chunkSnapshot(Object levelChunk) throws Exception {
-        Class<?> dataClass = Class.forName("net.minecraft.network.protocol.game.ClientboundLevelChunkPacketData");
+        Class<?> dataClass = Mappings.forName("net.minecraft.network.protocol.game.ClientboundLevelChunkPacketData");
         Object data = dataClass.getConstructor(levelChunk.getClass()).newInstance(levelChunk);
-        Object readBuffer = dataClass.getMethod("getReadBuffer").invoke(data);
-        int length = (int) readBuffer.getClass().getMethod("readableBytes").invoke(readBuffer);
+        Object readBuffer = Mappings.method(dataClass, "getReadBuffer").invoke(data);
+        int length = (int) Mappings.method(readBuffer.getClass(), "readableBytes").invoke(readBuffer);
         byte[] bytes = new byte[length];
-        readBuffer.getClass().getMethod("readBytes", byte[].class).invoke(readBuffer, bytes);
+        Mappings.method(readBuffer.getClass(), "readBytes", byte[].class).invoke(readBuffer, bytes);
         return bytes;
     }
     // The server's own stone block state.
@@ -216,13 +226,13 @@ public final class ChunkMaskSelfTest {
     }
     // The server's own block state for a Blocks field.
     private static Object blockState(String field) throws Exception {
-        Class<?> blocks = Class.forName("net.minecraft.world.level.block.Blocks");
-        Object block = blocks.getField(field).get(null);
-        return block.getClass().getMethod("defaultBlockState").invoke(block);
+        Class<?> blocks = Mappings.forName("net.minecraft.world.level.block.Blocks");
+        Object block = Mappings.field(blocks, field).get(null);
+        return Mappings.method(block.getClass(), "defaultBlockState").invoke(block);
     }
     // A buffer over the given bytes, in the server's own format.
     private static Object buffer(byte[] bytes) throws Exception {
-        Class<?> bufferClass = Class.forName("net.minecraft.network.FriendlyByteBuf");
+        Class<?> bufferClass = Mappings.forName("net.minecraft.network.FriendlyByteBuf");
         return bufferClass.getConstructor(io.netty.buffer.ByteBuf.class).newInstance(io.netty.buffer.Unpooled.wrappedBuffer(bytes));
     }
     // Reads the next section of a chunk snapshot.
@@ -231,15 +241,28 @@ public final class ChunkMaskSelfTest {
         if (section == null) {
             return null;
         }
-        Class<?> sectionClass = Class.forName("net.minecraft.world.level.chunk.LevelChunkSection");
-        Class<?> bufferClass = Class.forName("net.minecraft.network.FriendlyByteBuf");
-        sectionClass.getMethod("read", bufferClass).invoke(section, reader);
+        Class<?> sectionClass = Mappings.forName("net.minecraft.world.level.chunk.LevelChunkSection");
+        Class<?> bufferClass = Mappings.forName("net.minecraft.network.FriendlyByteBuf");
+        Mappings.method(sectionClass, "read", bufferClass).invoke(section, reader);
         return section;
     }
     private static Object invoke(Object target, String name) throws Exception {
-        return target.getClass().getMethod(name).invoke(target);
+        return Mappings.method(target.getClass(), name).invoke(target);
     }
+    // PalettedContainer#get, looked up once per class: the check reads every block of several sections, and a lookup per block
+    // made hundreds of megabytes of garbage at every start.
+    private static final ClassValue<java.lang.reflect.Method> GET_STATE = new ClassValue<>() {
+        @Override
+        protected java.lang.reflect.Method computeValue(Class<?> type) {
+            try {
+                return Mappings.method(type, "get", int.class, int.class, int.class);
+            } catch (NoSuchMethodException exception) {
+                throw new IllegalStateException(exception);
+            }
+        }
+    };
+
     private static Object blockState(Object states, int x, int y, int z) throws Exception {
-        return states.getClass().getMethod("get", int.class, int.class, int.class).invoke(states, x, y, z);
+        return GET_STATE.get(states.getClass()).invoke(states, x, y, z);
     }
 }

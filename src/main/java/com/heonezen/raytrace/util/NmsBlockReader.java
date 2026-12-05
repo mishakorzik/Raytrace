@@ -31,6 +31,7 @@ public final class NmsBlockReader {
     private static final Method SHAPE_CLIP;
     private static final Method SHAPE_IS_EMPTY;
     private static final Method SHAPE_IS_FULL;
+    private static final boolean SHAPE_FULL_STATIC;
     private static final Constructor<?> BLOCK_POS_CTOR;
     private static final Constructor<?> VEC3_CTOR;
     // VoxelShape#toAabbs and AABB bounds: partial shapes are cached as numbers and tested without allocation.
@@ -44,7 +45,7 @@ public final class NmsBlockReader {
         @Override
         protected MethodHandle computeValue(Class<?> type) {
             try {
-                return MethodHandles.publicLookup().unreflect(type.getMethod("getHandle")).asType(OBJ_TO_OBJ);
+                return MethodHandles.publicLookup().unreflect(Mappings.method(type, "getHandle")).asType(OBJ_TO_OBJ);
             } catch (ReflectiveOperationException | RuntimeException exception) {
                 return NO_HANDLE;
             }
@@ -66,21 +67,21 @@ public final class NmsBlockReader {
         Method getMaterial = null;
         try {
             MethodHandles.Lookup lookup = MethodHandles.publicLookup();
-            Class<?> levelClass = Class.forName("net.minecraft.server.level.ServerLevel");
-            chunkSource = lookup.unreflect(levelClass.getMethod("getChunkSource")).asType(OBJ_TO_OBJ);
-            Class<?> sourceClass = Class.forName("net.minecraft.server.level.ServerChunkCache");
-            chunkAt = lookup.unreflect(sourceClass.getMethod("getChunkAtIfLoadedImmediately", int.class, int.class)).asType(CHUNK_AT);
-            Class<?> chunkClass = Class.forName("net.minecraft.world.level.chunk.LevelChunk");
-            getBlockState = lookup.unreflect(chunkClass.getMethod("getBlockState", int.class, int.class, int.class)).asType(STATE_AT);
-            Class<?> stateClass = Class.forName("net.minecraft.world.level.block.state.BlockState");
+            Class<?> levelClass = Mappings.forName("net.minecraft.server.level.ServerLevel");
+            chunkSource = lookup.unreflect(Mappings.method(levelClass, "getChunkSource")).asType(OBJ_TO_OBJ);
+            Class<?> sourceClass = Mappings.forName("net.minecraft.server.level.ServerChunkCache");
+            chunkAt = lookup.unreflect(Mappings.method(sourceClass, "getChunkAtIfLoadedImmediately", int.class, int.class)).asType(CHUNK_AT);
+            Class<?> chunkClass = Mappings.forName("net.minecraft.world.level.chunk.LevelChunk");
+            getBlockState = lookup.unreflect(Mappings.method(chunkClass, "getBlockState", int.class, int.class, int.class)).asType(STATE_AT);
+            Class<?> stateClass = Mappings.forName("net.minecraft.world.level.block.state.BlockState");
             try {
                 // canOcclude() is inherited from BlockBehaviour$BlockStateBase.
-                canOcclude = lookup.unreflect(stateClass.getMethod("canOcclude")).asType(OBJ_TO_BOOL);
+                canOcclude = lookup.unreflect(Mappings.method(stateClass, "canOcclude")).asType(OBJ_TO_BOOL);
             } catch (ReflectiveOperationException ignored) {
                 // Fall back to Paper's material accessor below.
             }
             try {
-                getMaterial = stateClass.getMethod("getBukkitMaterial");
+                getMaterial = Mappings.method(stateClass, "getBukkitMaterial");
             } catch (NoSuchMethodException ignored) {
                 // Paper-only accessor; canOcclude normally works without it.
             }
@@ -102,31 +103,22 @@ public final class NmsBlockReader {
         Constructor<?> vecCtor = null;
         String shapeFailure = null;
         try {
-            Class<?> blockGetter = Class.forName("net.minecraft.world.level.BlockGetter");
-            Class<?> blockPos = Class.forName("net.minecraft.core.BlockPos");
-            Class<?> stateClass = Class.forName("net.minecraft.world.level.block.state.BlockState");
+            Class<?> blockGetter = Mappings.forName("net.minecraft.world.level.BlockGetter");
+            Class<?> blockPos = Mappings.forName("net.minecraft.core.BlockPos");
+            Class<?> stateClass = Mappings.forName("net.minecraft.world.level.block.state.BlockState");
             try {
-                shapeMethod = stateClass.getMethod("getShape", blockGetter, blockPos);
+                shapeMethod = Mappings.method(stateClass, "getShape", blockGetter, blockPos);
                 shapeMethod.setAccessible(true);
             } catch (Throwable failure) {
                 shapeFailure = "BlockState.getShape " + failure;
             }
-            Class<?> shapeClass = Class.forName("net.minecraft.world.phys.shapes.VoxelShape");
-            Class<?> vec3 = Class.forName("net.minecraft.world.phys.Vec3");
-            clipMethod = shapeClass.getMethod("clip", vec3, vec3, blockPos);
+            Class<?> shapeClass = Mappings.forName("net.minecraft.world.phys.shapes.VoxelShape");
+            Class<?> vec3 = Mappings.forName("net.minecraft.world.phys.Vec3");
+            clipMethod = Mappings.method(shapeClass, "clip", vec3, vec3, blockPos);
             clipMethod.setAccessible(true);
-            emptyMethod = shapeClass.getMethod("isEmpty");
+            emptyMethod = Mappings.method(shapeClass, "isEmpty");
             emptyMethod.setAccessible(true);
-            // The "is this shape the full cube" check has three names across versions: isCubeLike() (26.x, protected), isFullBlock() (older).
-            try {
-                fullMethod = shapeClass.getDeclaredMethod("isCubeLike");
-            } catch (NoSuchMethodException ignored) {
-                try {
-                    fullMethod = shapeClass.getMethod("isFullBlock");
-                } catch (NoSuchMethodException ignoredAgain) {
-                    fullMethod = shapeClass.getMethod("isFullCube");
-                }
-            }
+            fullMethod = fullShapeMethod(shapeClass);
             fullMethod.setAccessible(true);
             vecCtor = vec3.getConstructor(double.class, double.class, double.class);
             vecCtor.setAccessible(true);
@@ -141,13 +133,13 @@ public final class NmsBlockReader {
         Method toAabbs = null;
         java.lang.reflect.Field[] bounds = null;
         try {
-            Class<?> shapeClass = Class.forName("net.minecraft.world.phys.shapes.VoxelShape");
-            Class<?> aabb = Class.forName("net.minecraft.world.phys.AABB");
-            Method candidate = shapeClass.getMethod("toAabbs");
+            Class<?> shapeClass = Mappings.forName("net.minecraft.world.phys.shapes.VoxelShape");
+            Class<?> aabb = Mappings.forName("net.minecraft.world.phys.AABB");
+            Method candidate = Mappings.method(shapeClass, "toAabbs");
             java.lang.reflect.Field[] fields = new java.lang.reflect.Field[6];
             String[] names = {"minX", "minY", "minZ", "maxX", "maxY", "maxZ"};
             for (int i = 0; i < names.length; i++) {
-                fields[i] = aabb.getField(names[i]);
+                fields[i] = Mappings.field(aabb, names[i]);
                 if (fields[i].getType() != double.class) {
                     throw new NoSuchFieldException(names[i] + " is not a double");
                 }
@@ -163,6 +155,7 @@ public final class NmsBlockReader {
         SHAPE_CLIP = clipMethod;
         SHAPE_IS_EMPTY = emptyMethod;
         SHAPE_IS_FULL = fullMethod;
+        SHAPE_FULL_STATIC = fullMethod != null && java.lang.reflect.Modifier.isStatic(fullMethod.getModifiers());
         BLOCK_POS_CTOR = posCtor;
         VEC3_CTOR = vecCtor;
         SHAPES_AVAILABLE = shapeMethod != null && clipMethod != null && emptyMethod != null && fullMethod != null && posCtor != null && vecCtor != null;
@@ -170,6 +163,18 @@ public final class NmsBlockReader {
     }
 
     private NmsBlockReader() {}
+
+    // "Is this shape a full cube": isCubeLike (26.x), isFullBlock/isFullCube, else the static Block.isShapeFullBlock (1.20.5+).
+    private static Method fullShapeMethod(Class<?> shapeClass) throws ReflectiveOperationException {
+        for (String name : new String[]{"isCubeLike", "isFullBlock", "isFullCube"}) {
+            try {
+                return Mappings.declaredMethod(shapeClass, name);
+            } catch (NoSuchMethodException ignored) {
+                // next name
+            }
+        }
+        return Mappings.method(Mappings.forName("net.minecraft.world.level.block.Block"), "isShapeFullBlock", shapeClass);
+    }
 
     // Whether direct server block reads work on this server.
     public static boolean available() {
@@ -184,6 +189,19 @@ public final class NmsBlockReader {
     // Which shape lookup failed, or null when shapes work.
     public static String shapeFailure() {
         return SHAPE_FAILURE;
+    }
+
+    // The server level behind a Bukkit world, or null. A plain field read: safe on every thread.
+    public static Object levelOf(World world) {
+        if (world == null) {
+            return null;
+        }
+        try {
+            MethodHandle getHandle = GET_HANDLE.get(world.getClass());
+            return getHandle == NO_HANDLE ? null : (Object) getHandle.invokeExact((Object) world);
+        } catch (Throwable throwable) {
+            return null;
+        }
     }
 
     // The chunk source (the object that hands out loaded chunks) of a world, or null.
@@ -232,6 +250,156 @@ public final class NmsBlockReader {
         }
     }
 
+    // Section access for the open-air test, set up on first use.
+    private static final class Sections {
+        static final MethodHandle INDEX;
+        static final MethodHandle SECTION;
+        static final MethodHandle ONLY_AIR;
+
+        static {
+            MethodHandle index = null;
+            MethodHandle section = null;
+            MethodHandle onlyAir = null;
+            try {
+                MethodHandles.Lookup lookup = MethodHandles.publicLookup();
+                Class<?> chunkClass = Mappings.forName("net.minecraft.world.level.chunk.LevelChunk");
+                Class<?> sectionClass = Mappings.forName("net.minecraft.world.level.chunk.LevelChunkSection");
+                index = lookup.unreflect(Mappings.method(chunkClass, "getSectionIndex", int.class)).asType(MethodType.methodType(int.class, Object.class, int.class));
+                section = lookup.unreflect(Mappings.method(chunkClass, "getSection", int.class)).asType(MethodType.methodType(Object.class, Object.class, int.class));
+                onlyAir = lookup.unreflect(Mappings.method(sectionClass, "hasOnlyAir")).asType(OBJ_TO_BOOL);
+            } catch (Throwable ignored) {
+                // Not on this version: the open-air test reads the blocks instead.
+            }
+            INDEX = index;
+            SECTION = section;
+            ONLY_AIR = onlyAir;
+        }
+    }
+
+    private static final class BlockEntities {
+        static final MethodHandle HAS_BLOCK_ENTITY;
+        static final MethodHandle BLOCK_ENTITIES;
+        static final Constructor<?> POSITION;
+
+        static {
+            MethodHandle hasBlockEntity = null;
+            MethodHandle blockEntities = null;
+            Constructor<?> position = null;
+            try {
+                MethodHandles.Lookup lookup = MethodHandles.publicLookup();
+                Class<?> stateClass = Mappings.forName("net.minecraft.world.level.block.state.BlockState");
+                Class<?> chunkClass = Mappings.forName("net.minecraft.world.level.chunk.LevelChunk");
+                hasBlockEntity = lookup.unreflect(Mappings.method(stateClass, "hasBlockEntity")).asType(OBJ_TO_BOOL);
+                blockEntities = lookup.unreflect(Mappings.method(chunkClass, "getBlockEntities")).asType(OBJ_TO_OBJ);
+                position = Mappings.forName("net.minecraft.core.BlockPos").getConstructor(int.class, int.class, int.class);
+            } catch (Throwable ignored) {
+                hasBlockEntity = null;
+            }
+            HAS_BLOCK_ENTITY = hasBlockEntity;
+            BLOCK_ENTITIES = blockEntities;
+            POSITION = position;
+        }
+    }
+
+    public static boolean hasBlockEntity(Object state) {
+        if (state == null || BlockEntities.HAS_BLOCK_ENTITY == null) {
+            return false;
+        }
+        try {
+            return (boolean) BlockEntities.HAS_BLOCK_ENTITY.invokeExact(state);
+        } catch (Throwable throwable) {
+            return false;
+        }
+    }
+
+    public static Object blockEntityUpdatePacket(Object chunk, int x, int y, int z) {
+        if (chunk == null || BlockEntities.BLOCK_ENTITIES == null || BlockEntities.POSITION == null) {
+            return null;
+        }
+        try {
+            Object map = (Object) BlockEntities.BLOCK_ENTITIES.invokeExact(chunk);
+            if (!(map instanceof java.util.Map<?, ?> entities)) {
+                return null;
+            }
+            Object blockEntity = entities.get(BlockEntities.POSITION.newInstance(x, y, z));
+            return blockEntity == null ? null : com.heonezen.raytrace.protocol.NativeProtocol.invokeIfPresent(blockEntity, "getUpdatePacket");
+        } catch (Throwable throwable) {
+            return null;
+        }
+    }
+
+    // Why the server's own "section is all air" count cannot be used, or null when it can (start-up self-check): rays, sight lines
+    // and the open-air fill skip empty sections with it, and without it they read every block of them.
+    public static String airSectionProblem(World world, int chunkX, int chunkZ) {
+        if (!AVAILABLE) {
+            return "the server's chunks cannot be read directly";
+        }
+        if (Sections.ONLY_AIR == null || Sections.SECTION == null || Sections.INDEX == null) {
+            return "LevelChunkSection.hasOnlyAir, LevelChunk.getSection or getSectionIndex was not found";
+        }
+        Object chunk = chunkAt(world, chunkX, chunkZ);
+        if (chunk == null) {
+            // Nothing loaded to try it on: not a failure.
+            return null;
+        }
+        // The topmost section of a world is open sky almost everywhere; the lowest one is never air in a normal world.
+        boolean top = sectionHasOnlyAir(chunk, world.getMaxHeight() - 1);
+        int surface = world.getHighestBlockYAt(chunkX << 4, chunkZ << 4);
+        if (!top && surface < world.getMaxHeight() - 16) {
+            return "the empty top section of chunk " + chunkX + "," + chunkZ + " does not read as air";
+        }
+        return null;
+    }
+
+    // Whether the 16 x 16 x 16 section holding this Y is nothing but air, as the server keeps count of it: a single call instead of
+    // 4096 block reads. False when it is not, or when this server cannot tell.
+    public static boolean sectionHasOnlyAir(Object chunk, int y) {
+        if (chunk == null || Sections.ONLY_AIR == null) {
+            return false;
+        }
+        try {
+            Object section = (Object) Sections.SECTION.invokeExact(chunk, (int) Sections.INDEX.invokeExact(chunk, y));
+            return section != null && (boolean) Sections.ONLY_AIR.invokeExact(section);
+        } catch (Throwable throwable) {
+            return false;
+        }
+    }
+
+    // The server's air, cave air and void air states (each has exactly one), looked up once.
+    private static volatile Object[] airStates;
+
+    // Whether a block state is air of any kind: an identity check against the three air states, no map lookup.
+    public static boolean isAirState(Object state) {
+        Object[] air = airStates;
+        if (air == null) {
+            air = resolveAirStates();
+            airStates = air;
+        }
+        for (Object candidate : air) {
+            if (candidate == state) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static Object[] resolveAirStates() {
+        java.util.List<Object> states = new java.util.ArrayList<>(3);
+        for (Material material : new Material[]{Material.AIR, Material.CAVE_AIR, Material.VOID_AIR}) {
+            try {
+                // CraftBlockData#getState is the server's own state; without a running server nothing counts as air.
+                org.bukkit.block.data.BlockData data = material.createBlockData();
+                Object state = Mappings.method(data.getClass(), "getState").invoke(data);
+                if (state != null) {
+                    states.add(state);
+                }
+            } catch (Throwable throwable) {
+                // not resolvable here
+            }
+        }
+        return states.toArray();
+    }
+
     // The Bukkit material of an NMS block state, or null when the accessor is unavailable.
     public static Material materialOf(Object state) {
         if (state == null || GET_BUKKIT_MATERIAL == null) {
@@ -276,11 +444,11 @@ public final class NmsBlockReader {
         if (name.endsWith("_ORE") || name.endsWith("SHULKER_BOX")) {
             return true;
         }
-        return switch (material) {
-            case ANCIENT_DEBRIS, CHEST, TRAPPED_CHEST, BARREL, ENDER_CHEST, HOPPER, DISPENSER, DROPPER, FURNACE, BLAST_FURNACE, SMOKER, BREWING_STAND, BEACON, ENCHANTING_TABLE, SPAWNER, TRIAL_SPAWNER, VAULT, DECORATED_POT, SUSPICIOUS_SAND, SUSPICIOUS_GRAVEL, DRAGON_EGG, RAW_IRON_BLOCK, RAW_COPPER_BLOCK, RAW_GOLD_BLOCK -> true;
-            default -> false;
-        };
+        return SENSITIVE_NAMES.contains(name);
     }
+
+    // By name: trial spawners, vaults, decorated pots and suspicious blocks do not exist on every version.
+    private static final java.util.Set<String> SENSITIVE_NAMES = java.util.Set.of("ANCIENT_DEBRIS", "CHEST", "TRAPPED_CHEST", "BARREL", "ENDER_CHEST", "HOPPER", "DISPENSER", "DROPPER", "FURNACE", "BLAST_FURNACE", "SMOKER", "BREWING_STAND", "BEACON", "ENCHANTING_TABLE", "SPAWNER", "TRIAL_SPAWNER", "VAULT", "DECORATED_POT", "SUSPICIOUS_SAND", "SUSPICIOUS_GRAVEL", "DRAGON_EGG", "RAW_IRON_BLOCK", "RAW_COPPER_BLOCK", "RAW_GOLD_BLOCK");
     // Whether a block state occludes sight.
     public static boolean occludes(Object state) {
         if (state == null) {
@@ -310,7 +478,8 @@ public final class NmsBlockReader {
             return false;
         }
         Object state = stateAt(chunk, worldX & 15, worldY, worldZ & 15);
-        if (state == null) {
+        if (state == null || isAirState(state)) {
+            // Air, the commonest answer by far: no occlusion or shape lookup.
             return false;
         }
         boolean base = occludes(state);
@@ -352,7 +521,8 @@ public final class NmsBlockReader {
             if (shape == null) {
                 return Boolean.FALSE;
             }
-            if ((Boolean) SHAPE_IS_EMPTY.invoke(shape) || (Boolean) SHAPE_IS_FULL.invoke(shape)) {
+            boolean full = (Boolean) (SHAPE_FULL_STATIC ? SHAPE_IS_FULL.invoke(null, shape) : SHAPE_IS_FULL.invoke(shape));
+            if ((Boolean) SHAPE_IS_EMPTY.invoke(shape) || full) {
                 // Air never blocks; full cubes are covered by canOcclude(), so glass stays see-through.
                 return Boolean.FALSE;
             }

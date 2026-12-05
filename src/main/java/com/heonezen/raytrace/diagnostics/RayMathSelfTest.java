@@ -1,5 +1,6 @@
 package com.heonezen.raytrace.diagnostics;
 
+import com.heonezen.raytrace.util.Mappings;
 import com.heonezen.raytrace.config.LayerBand;
 import com.heonezen.raytrace.config.RaytraceConfig;
 import com.heonezen.raytrace.config.WorldSettings;
@@ -74,7 +75,7 @@ public final class RayMathSelfTest {
         for (String className : classNames) {
             Class<?> type;
             try {
-                type = Class.forName(className, false, RayMathSelfTest.class.getClassLoader());
+                type = Mappings.forName(className, false, RayMathSelfTest.class.getClassLoader());
             } catch (ClassNotFoundException | LinkageError missing) {
                 continue;
             }
@@ -82,6 +83,8 @@ public final class RayMathSelfTest {
             results.add(new Result("a " + name + " is classified as " + expected, actual == expected, actual == expected ? "" : String.valueOf(actual)));
             return;
         }
+        // A class missing under every known name is a failure too, not a skipped check.
+        results.add(new Result("a " + name + " is classified as " + expected, false, "the class was not found under any known name"));
     }
 
     // The segment/box test that decides sight through stairs, slabs and fences.
@@ -142,12 +145,12 @@ public final class RayMathSelfTest {
     // The block state the server uses for a material.
     private static Object serverBlockState(Material material) {
         try {
-            Class<?> blocks = Class.forName("net.minecraft.world.level.block.Blocks");
-            Object block = blocks.getField(material.name()).get(null);
+            Class<?> blocks = Mappings.forName("net.minecraft.world.level.block.Blocks");
+            Object block = Mappings.field(blocks, material.name()).get(null);
             if (block == null) {
                 return null;
             }
-            return block.getClass().getMethod("defaultBlockState").invoke(block);
+            return Mappings.method(block.getClass(), "defaultBlockState").invoke(block);
         } catch (Throwable throwable) {
             return null;
         }
@@ -355,14 +358,14 @@ public final class RayMathSelfTest {
         float[] zs;
         int count;
         try {
-            Method rayPlan = RaytraceEngine.class.getDeclaredMethod("rayPlan", int.class, int.class);
+            Method rayPlan = Mappings.declaredMethod(RaytraceEngine.class, "rayPlan", int.class, int.class);
             rayPlan.setAccessible(true);
             Object plan = rayPlan.invoke(engine, 7, 176);
 
-            Method countMethod = plan.getClass().getMethod("count");
-            Method xsMethod = plan.getClass().getMethod("xs");
-            Method ysMethod = plan.getClass().getMethod("ys");
-            Method zsMethod = plan.getClass().getMethod("zs");
+            Method countMethod = Mappings.method(plan.getClass(), "count");
+            Method xsMethod = Mappings.method(plan.getClass(), "xs");
+            Method ysMethod = Mappings.method(plan.getClass(), "ys");
+            Method zsMethod = Mappings.method(plan.getClass(), "zs");
             countMethod.setAccessible(true);
             xsMethod.setAccessible(true);
             ysMethod.setAccessible(true);

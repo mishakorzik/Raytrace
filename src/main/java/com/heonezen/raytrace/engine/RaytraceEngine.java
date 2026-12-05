@@ -1,5 +1,6 @@
 package com.heonezen.raytrace.engine;
 
+import com.heonezen.raytrace.util.Mappings;
 import com.heonezen.raytrace.config.GridSettings;
 import com.heonezen.raytrace.config.RaytraceConfig;
 import com.heonezen.raytrace.config.WorldSettings;
@@ -11,8 +12,8 @@ import com.heonezen.raytrace.util.EntityKinds;
 import com.heonezen.raytrace.util.EntitySnapshot;
 import com.heonezen.raytrace.util.LongIntMap;
 import com.heonezen.raytrace.util.NmsBlockReader;
-import io.papermc.paper.math.Position;
-import io.papermc.paper.threadedregions.scheduler.ScheduledTask;
+import com.heonezen.raytrace.compat.BlockChanges;
+import com.heonezen.raytrace.compat.Scheduling;
 import org.bukkit.Bukkit;
 import org.bukkit.Chunk;
 import org.bukkit.GameMode;
@@ -21,7 +22,6 @@ import org.bukkit.Material;
 import org.bukkit.World;
 import org.bukkit.block.Block;
 import org.bukkit.block.data.BlockData;
-import org.bukkit.entity.Display;
 import org.bukkit.entity.Entity;
 import org.bukkit.entity.Hanging;
 import org.bukkit.entity.Item;
@@ -50,8 +50,6 @@ public final class RaytraceEngine {
 
     // Hard cap on the scan radius, regardless of view distance.
     private static final int ABSOLUTE_MAX_RADIUS_CHUNKS = 32;
-    // Extra chunks past the player's view distance, so edge chunks are earned before they appear.
-    private static final int VIEW_DISTANCE_MARGIN_CHUNKS = 1;
 
     // Horizontal cones in yaw degrees; front is widest and back narrowest.
     private static final double FRONT_MIN_YAW = -85.0;
@@ -101,13 +99,14 @@ public final class RaytraceEngine {
     private static final long CEILING_CACHE_NANOS = 3_000_000_000L;
     // A stale chunk ceiling is still a fine upper bound for skipping air cells (2 minutes).
     private static final long CEILING_BOUND_NANOS = 120_000_000_000L;
-    private static final int MAX_CEILING_ENTRIES_PER_WORLD = 8192;
+    // About 2 KB each: 16384 chunks (some 25 players' view areas apart) is at most about 34 MB.
+    private static final int MAX_CEILING_ENTRIES_PER_WORLD = 16384;
     private static final int MAX_DEFERRED_CELLS = 4096;
 
     private final Plugin plugin;
     private final RaytraceConfig config;
     private final Map<UUID, PlayerState> states = new ConcurrentHashMap<>();
-    private final Map<UUID, ScheduledTask> tasks = new ConcurrentHashMap<>();
+    private final Map<UUID, Scheduling.Task> tasks = new ConcurrentHashMap<>();
     private final Map<Material, BlockData> fakeBlockDataCache = new ConcurrentHashMap<>();
     private final Map<RayCounts, RayPlan> rayPlanCache = new ConcurrentHashMap<>();
 
@@ -126,7 +125,7 @@ public final class RaytraceEngine {
     // The masking ceiling per column of a chunk, as seen by the chunk packets (short-lived).
     private final Map<CeilingKey, CeilingEntry> ceilingCache = new ConcurrentHashMap<>();
     // The same data for point lookups (block updates, effects, entity checks), per world.
-    private final Map<UUID, ConcurrentHashMap<Long, CeilingEntry>> pointCeilings = new ConcurrentHashMap<>();
+    private final Map<UUID, com.heonezen.raytrace.util.ConcurrentLongMap<CeilingEntry>> pointCeilings = new ConcurrentHashMap<>();
     // The server's own block state for each fake block material.
     private final Map<Material, Object> fakeStateCache = new ConcurrentHashMap<>();
     // The server's own factory for the block-state and biome containers of a section.
@@ -137,20 +136,121 @@ public final class RaytraceEngine {
     // Per-column ceilings of one chunk. maxHard bounds every masked Y in the chunk.
     record CeilingEntry(int[] ceilings, int[] oreCeilings, int maxHard, long expiresAt, long boundUntil) {}
 
+    private static final int MAX_SENT_TOPS_PER_WORLD = 262_144;
+    private static final double RECHECK_DISTANCE_SQ = 32.0 * 32.0;
+    private static final int RECHECK_STEP_BUDGET = 16_384;
+    private static final double NEAR_VALUABLE_DISTANCE_SQ = 16.0 * 16.0;
+    private static final String[] TO_BLOW_FIELDS = {"toBlow"};
+
+    private final Map<UUID, com.heonezen.raytrace.util.ConcurrentLongMap<SentTops>> sentTops = new ConcurrentHashMap<>();
+
+    static final class SentTops {
+        final short[] lowSoil;
+        final short[] highHard;
+        final int highMax;
+
+        SentTops(short[] lowSoil, short[] highHard) {
+            this.lowSoil = lowSoil;
+            this.highHard = highHard;
+            int max = Integer.MIN_VALUE;
+            for (short value : highHard) {
+                max = Math.max(max, value);
+            }
+            this.highMax = max;
+        }
+
+        static SentTops of(int[] soil, int[] hard) {
+            short[] low = new short[256];
+            short[] high = new short[256];
+            for (int i = 0; i < 256; i++) {
+                low[i] = clampY(soil[i]);
+                high[i] = clampY(hard[i]);
+            }
+            return new SentTops(low, high);
+        }
+
+        boolean covers(int[] soil, int[] hard) {
+            for (int i = 0; i < 256; i++) {
+                if (clampY(soil[i]) < lowSoil[i] || clampY(hard[i]) > highHard[i]) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        SentTops merge(int[] soil, int[] hard) {
+            short[] low = lowSoil;
+            short[] high = highHard;
+            for (int i = 0; i < 256; i++) {
+                short soilY = clampY(soil[i]);
+                short hardY = clampY(hard[i]);
+                if (soilY < low[i]) {
+                    if (low == lowSoil) {
+                        low = lowSoil.clone();
+                    }
+                    low[i] = soilY;
+                }
+                if (hardY > high[i]) {
+                    if (high == highHard) {
+                        high = highHard.clone();
+                    }
+                    high[i] = hardY;
+                }
+            }
+            return low == lowSoil && high == highHard ? this : new SentTops(low, high);
+        }
+
+        private static short clampY(int y) {
+            return (short) Math.max(Short.MIN_VALUE, Math.min(Short.MAX_VALUE, y));
+        }
+    }
+
+    void noteSentTops(UUID worldId, int chunkX, int chunkZ, int[] soil, int[] hard) {
+        com.heonezen.raytrace.util.ConcurrentLongMap<SentTops> perWorld = sentTops.computeIfAbsent(worldId, ignored -> new com.heonezen.raytrace.util.ConcurrentLongMap<>());
+        long key = chunkKey(chunkX, chunkZ);
+        SentTops current = perWorld.get(key);
+        if (current != null && current.covers(soil, hard)) {
+            return;
+        }
+        synchronized (perWorld) {
+            current = perWorld.get(key);
+            SentTops next = current == null ? SentTops.of(soil, hard) : current.merge(soil, hard);
+            if (next == current) {
+                return;
+            }
+            if (current == null && perWorld.size() >= MAX_SENT_TOPS_PER_WORLD) {
+                perWorld.clear();
+            }
+            perWorld.put(key, next);
+        }
+    }
+
+    SentTops sentTops(UUID worldId, int chunkX, int chunkZ) {
+        com.heonezen.raytrace.util.ConcurrentLongMap<SentTops> perWorld = sentTops.get(worldId);
+        return perWorld == null ? null : perWorld.get(chunkKey(chunkX, chunkZ));
+    }
+
     public RaytraceEngine(Plugin plugin, RaytraceConfig config) {
         this.plugin = plugin;
         this.config = config;
     }
 
     public void start() {
+        Map<UUID, Set<Long>> refreshed = new ConcurrentHashMap<>();
         for (Player player : Bukkit.getOnlinePlayers()) {
             // Folia: run on the player's own scheduler; the enable thread may not touch their chunks.
-            player.getScheduler().run(plugin, ignored -> onJoin(player), null);
+            Scheduling.runFor(plugin, player, () -> {
+                onJoin(player);
+                World world = player.getWorld();
+                if (states.containsKey(player.getUniqueId()) && config.worldSettings(world).terrainMaskingEnabled()) {
+                    refreshChunksAround(player, world, refreshed.computeIfAbsent(world.getUID(), ignored -> ConcurrentHashMap.newKeySet()));
+                }
+            });
         }
     }
 
     public void stop() {
-        for (ScheduledTask task : tasks.values()) {
+        for (Scheduling.Task task : tasks.values()) {
             task.cancel();
         }
         tasks.clear();
@@ -166,9 +266,68 @@ public final class RaytraceEngine {
             }
             NativeProtocol.uninstall(state.channel());
         }
+        if (!serverStopping()) {
+            restoreRealTerrain();
+        }
         states.clear();
         ceilingCache.clear();
         pointCeilings.clear();
+        sentTops.clear();
+    }
+
+    private static boolean serverStopping() {
+        try {
+            return Bukkit.isStopping();
+        } catch (Throwable throwable) {
+            return true;
+        }
+    }
+
+    private void restoreRealTerrain() {
+        Map<UUID, Set<Long>> refreshed = new HashMap<>();
+        for (Player player : Bukkit.getOnlinePlayers()) {
+            try {
+                PlayerState state = states.get(player.getUniqueId());
+                World world = player.getWorld();
+                if (state == null || state.bypassed() || !config.worldSettings(world).terrainMaskingEnabled()) {
+                    continue;
+                }
+                refreshChunksAround(player, world, refreshed.computeIfAbsent(world.getUID(), ignored -> new java.util.HashSet<>()));
+            } catch (RuntimeException exception) {
+                plugin.getLogger().log(Level.FINE, "Could not resend real terrain to " + player.getName(), exception);
+            }
+        }
+    }
+
+    private void refreshChunksAround(Player player, World world, Set<Long> done) {
+        int radius = effectiveScanRadius(player, world);
+        Location location = player.getLocation();
+        int centerX = location.getBlockX() >> 4;
+        int centerZ = location.getBlockZ() >> 4;
+        for (int chunkX = centerX - radius; chunkX <= centerX + radius; chunkX++) {
+            for (int chunkZ = centerZ - radius; chunkZ <= centerZ + radius; chunkZ++) {
+                if (!done.add(chunkKey(chunkX, chunkZ))) {
+                    continue;
+                }
+                if (Scheduling.ownsChunk(world, chunkX, chunkZ)) {
+                    refreshChunk(world, chunkX, chunkZ);
+                } else if (plugin.isEnabled()) {
+                    int x = chunkX;
+                    int z = chunkZ;
+                    Scheduling.runAt(plugin, new Location(world, (x << 4) + 8, 0, (z << 4) + 8), () -> refreshChunk(world, x, z));
+                }
+            }
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private static void refreshChunk(World world, int chunkX, int chunkZ) {
+        try {
+            if (world.isChunkLoaded(chunkX, chunkZ)) {
+                world.refreshChunk(chunkX, chunkZ);
+            }
+        } catch (RuntimeException ignored) {
+        }
     }
 
     public void onJoin(Player player) {
@@ -191,7 +350,7 @@ public final class RaytraceEngine {
     }
 
     public void onQuit(Player player) {
-        ScheduledTask task = tasks.remove(player.getUniqueId());
+        Scheduling.Task task = tasks.remove(player.getUniqueId());
         if (task != null) {
             task.cancel();
         }
@@ -200,6 +359,17 @@ public final class RaytraceEngine {
             // The client is gone: there is nobody to hand hidden entities back to.
             state.clearEntities();
         }
+    }
+
+    private void retire(UUID playerId, PlayerState state) {
+        if (!states.remove(playerId, state)) {
+            return;
+        }
+        Scheduling.Task task = tasks.remove(playerId);
+        if (task != null) {
+            task.cancel();
+        }
+        state.clearEntities();
     }
 
     // Full reset after a world change or respawn; same-world teleports keep what was earned.
@@ -243,25 +413,33 @@ public final class RaytraceEngine {
 
     // Full reload after a config change: every player's terrain is re-masked and earned again, on their own scheduler.
     public void reloadAllPlayers() {
+        reloadAllPlayers(config.worldsSnapshot());
+    }
+
+    public void reloadAllPlayers(Map<String, WorldSettings> before) {
+        Map<UUID, Set<Long>> refreshed = new ConcurrentHashMap<>();
         for (Player player : Bukkit.getOnlinePlayers()) {
-            player.getScheduler().run(plugin, ignored -> reloadPlayer(player), null);
+            Scheduling.runFor(plugin, player, () -> reloadPlayer(player, before, refreshed));
         }
     }
 
-    private void reloadPlayer(Player player) {
+    private void reloadPlayer(Player player, Map<String, WorldSettings> before, Map<UUID, Set<Long>> refreshed) {
         PlayerState state = states.get(player.getUniqueId());
         if (state == null) {
             return;
         }
         World world = player.getWorld();
         WorldSettings worldSettings = config.worldSettings(world);
+        boolean maskChanged = !RaytraceConfig.settingsIn(before, world.getName()).sameTerrainMask(worldSettings);
         Location eye = player.getEyeLocation();
         state.setWorld(world);
         state.updateEye(eye.getX(), eye.getY(), eye.getZ());
         // Re-mask everything the viewer had earned, then earn again from the new settings.
         revealHiddenEntities(player, state);
         Set<CellPos> earned = state.forgetInside();
-        if (!earned.isEmpty()) {
+        if (maskChanged) {
+            refreshChunksAround(player, world, refreshed.computeIfAbsent(world.getUID(), ignored -> ConcurrentHashMap.newKeySet()));
+        } else if (!earned.isEmpty() && worldSettings.terrainMaskingEnabled() && !state.bypassed()) {
             sendCellChanges(player, state, world, worldSettings, new ArrayList<>(earned), false);
         }
         if (state.hasHiddenEntities()) {
@@ -292,20 +470,27 @@ public final class RaytraceEngine {
             // Cells belong to the world the player is in; a chunk of another dimension at the same coordinates must not erase them.
             if (stateWorld != null && stateWorld.getUID().equals(worldId)) {
                 state.forgetColumn(chunkX, chunkZ);
+                state.forgetUnmaskedChunk(chunkX, chunkZ);
             }
         }
-        pointCeilings.getOrDefault(worldId, EMPTY_CEILINGS).remove(chunkKey(chunkX, chunkZ));
+        com.heonezen.raytrace.util.ConcurrentLongMap<CeilingEntry> perWorld = pointCeilings.get(worldId);
+        if (perWorld != null) {
+            perWorld.remove(chunkKey(chunkX, chunkZ));
+        }
+        com.heonezen.raytrace.util.ConcurrentLongMap<SentTops> tops = sentTops.get(worldId);
+        if (tops != null) {
+            tops.remove(chunkKey(chunkX, chunkZ));
+        }
         ceilingCache.remove(new CeilingKey(worldId, chunkX, chunkZ));
     }
 
-    private static final ConcurrentHashMap<Long, CeilingEntry> EMPTY_CEILINGS = new ConcurrentHashMap<>();
-
     private void startTask(Player player, PlayerState state) {
-        ScheduledTask existing = tasks.remove(player.getUniqueId());
+        Scheduling.Task existing = tasks.remove(player.getUniqueId());
         if (existing != null) {
             existing.cancel();
         }
-        ScheduledTask task = player.getScheduler().runAtFixedRate(plugin, scheduledTask -> tick(player, state), () -> onQuit(player), 1L, TICK_PERIOD);
+        UUID playerId = player.getUniqueId();
+        Scheduling.Task task = Scheduling.repeatFor(plugin, player, () -> tick(player, state), () -> retire(playerId, state), 1L, TICK_PERIOD);
         if (task != null) {
             tasks.put(player.getUniqueId(), task);
         }
@@ -338,6 +523,8 @@ public final class RaytraceEngine {
     private static final long MIN_SCAN_NANOS = 150_000L;
 
     private static final long TICK_FAILURE_LOG_INTERVAL_NANOS = 30_000_000_000L;
+    // How long (in plugin ticks) the client's and the player's world may disagree before the player's world is taken.
+    private static final int WORLD_MISMATCH_GRACE_TICKS = 100;
     private final java.util.concurrent.atomic.AtomicLong nextTickFailureLog = new java.util.concurrent.atomic.AtomicLong(System.nanoTime());
     private final java.util.concurrent.atomic.AtomicLong suppressedTickFailures = new java.util.concurrent.atomic.AtomicLong();
 
@@ -348,12 +535,30 @@ public final class RaytraceEngine {
         if (world == null) {
             return;
         }
-        state.setWorld(world);
+        if (state.takeClientReset()) {
+            // The client dropped its world on the Netty thread: drop the scans' pending cells and verdicts as well.
+            state.clearVisibleCells();
+            state.finishEntityPass();
+        }
+        // The packet stream decides which world the client is in. Between the player moving on the server and the
+        // respawn packet reaching the Netty thread the two differ, and nothing may be revealed from either world.
+        World clientWorld = state.world();
+        boolean mismatch = clientWorld != null && clientWorld != world && !clientWorld.getUID().equals(world.getUID());
+        if (mismatch && state.noteWorldMismatch(true) < WORLD_MISMATCH_GRACE_TICKS) {
+            return;
+        }
+        if (!mismatch) {
+            state.noteWorldMismatch(false);
+        }
+        if (clientWorld == null || mismatch) {
+            // No respawn packet named the world (or it was never readable): follow the player.
+            state.setWorld(world);
+        }
         state.updateEye(eye.getX(), eye.getY(), eye.getZ());
         Entity vehicle = player.getVehicle();
         state.setVehicleId(vehicle == null ? -1 : vehicle.getEntityId());
         state.setViewerId(player.getEntityId());
-        refreshBypass(player, state);
+        refreshBypass(player, state, world);
 
         WorldSettings worldSettings = config.worldSettings(world);
         if (!worldSettings.enabled() || state.bypassed()) {
@@ -371,13 +576,18 @@ public final class RaytraceEngine {
                 revealFocusCells(player, state, worldSettings, world, eye);
                 terrainBudget.spend(System.nanoTime() - started);
             }
+            if (state.hasHiddenChanges()) {
+                long started = System.nanoTime();
+                recheckHiddenChanges(player, state, worldSettings, world, eye);
+                terrainBudget.spend(System.nanoTime() - started);
+            }
             refreshVisibleCells(player, state, worldSettings, world, eye);
         }
         refreshEntityVisibility(player, state, worldSettings, world, eye);
     }
 
     // Spectators are exempt; the permission is looked up only every couple of seconds.
-    private void refreshBypass(Player player, PlayerState state) {
+    private void refreshBypass(Player player, PlayerState state, World world) {
         boolean was = state.bypassed();
         state.setSpectator(player.getGameMode() == GameMode.SPECTATOR);
         if (state.shouldRefreshPermission(PERMISSION_INTERVAL_TICKS)) {
@@ -389,14 +599,70 @@ public final class RaytraceEngine {
                 revealHiddenEntities(player, state);
             } else {
                 state.clearVisibleCells();
+                state.knowUnmaskedChunks(BlockRay.floor(state.eyeX()) >> 4, BlockRay.floor(state.eyeZ()) >> 4, effectiveScanRadius(player, world), config.blockGrid().size());
             }
+        }
+    }
+
+    private void recheckHiddenChanges(Player player, PlayerState state, WorldSettings worldSettings, World world, Location eye) {
+        long[] changes = state.hiddenChangeScratch;
+        int count = state.takeHiddenChanges(changes);
+        if (count == 0) {
+            return;
+        }
+        GridSettings.BlockGrid grid = config.blockGrid();
+        int size = grid.size();
+        int depthLimit = config.entityGrid().occlusionBlocks();
+        double ex = eye.getX();
+        double ey = eye.getY();
+        double ez = eye.getZ();
+        RayContext ctx = state.focusContext == null ? (state.focusContext = new RayContext(world, worldSettings, grid, RECHECK_STEP_BUDGET, Long.MAX_VALUE)) : state.focusContext.reset(world, worldSettings, grid, RECHECK_STEP_BUDGET, Long.MAX_VALUE);
+        List<CellPos> revealed = null;
+        try {
+            for (int i = 0; i < count && ctx.steps > 0; i++) {
+                long key = changes[i];
+                int x = CellPos.unpackX(key);
+                int y = CellPos.unpackY(key);
+                int z = CellPos.unpackZ(key);
+                int cellX = Math.floorDiv(x, size);
+                int cellY = Math.floorDiv(y, size);
+                int cellZ = Math.floorDiv(z, size);
+                if (y < ctx.minY || y >= ctx.maxY || state.isCellVisible(cellX, cellY, cellZ, size)) {
+                    continue;
+                }
+                double dx = x + 0.5 - ex;
+                double dy = y + 0.5 - ey;
+                double dz = z + 0.5 - ez;
+                if (dx * dx + dy * dy + dz * dz > RECHECK_DISTANCE_SQ) {
+                    continue;
+                }
+                Object chunk = ctx.slotChunk[ctx.slot(x >> 4, z >> 4)];
+                if (chunk == null) {
+                    continue;
+                }
+                int allowed = ctx.occludes(chunk, x, y, z) ? depthLimit - 1 : depthLimit;
+                if (allowed < 0 || !ctx.sees(ex, ey, ez, x + 0.5, y + 0.5, z + 0.5, allowed)) {
+                    continue;
+                }
+                CellPos cell = new CellPos(cellX, cellY, cellZ, size);
+                state.markCellVisible(cell);
+                if (revealed == null) {
+                    revealed = new ArrayList<>();
+                }
+                revealed.add(cell);
+            }
+        } finally {
+            ctx.release();
+        }
+        if (revealed != null) {
+            sendCellChanges(player, state, world, worldSettings, revealed, true);
         }
     }
 
     // Whether the given block shows real data to this viewer right now.
     public boolean isBlockVisible(Player viewer, int x, int y, int z) {
         PlayerState state = states.get(viewer.getUniqueId());
-        return state != null && state.isCellVisible(CellPos.of(x, y, z, config.blockGrid().size()));
+        return state != null && state.isBlockVisible(x, y, z, config.blockGrid().size());
     }
 
     // Whether this entity id is currently withheld from the viewer.
@@ -454,32 +720,36 @@ public final class RaytraceEngine {
     private void revealFocusCells(Player player, PlayerState state, WorldSettings worldSettings, World world, Location eye) {
         GridSettings.BlockGrid scanSettings = config.blockGrid();
         int depthLimit = config.entityGrid().occlusionBlocks();
-        RayContext ctx = new RayContext(world, worldSettings, scanSettings, FOCUS_STEP_BUDGET, Long.MAX_VALUE);
-        LongIntMap touched = state.focusTouched;
-        touched.clear();
+        RayContext ctx = state.focusContext == null ? (state.focusContext = new RayContext(world, worldSettings, scanSettings, FOCUS_STEP_BUDGET, Long.MAX_VALUE)) : state.focusContext.reset(world, worldSettings, scanSettings, FOCUS_STEP_BUDGET, Long.MAX_VALUE);
+        try {
+            LongIntMap touched = state.focusTouched;
+            touched.clear();
 
-        double ex = eye.getX();
-        double ey = eye.getY();
-        double ez = eye.getZ();
-        int focusDistance = effectiveScanRadius(player, world) * 16;
-        for (int[] offset : FOCUS_RAY_OFFSETS) {
-            double yaw = Math.toRadians(eye.getYaw()) + Math.toRadians(offset[0]);
-            double pitch = Math.toRadians(eye.getPitch()) + Math.toRadians(offset[1]);
-            double cosPitch = Math.cos(pitch);
-            double dx = -Math.sin(yaw) * cosPitch;
-            double dy = -Math.sin(pitch);
-            double dz = Math.cos(yaw) * cosPitch;
-            traceRay(ctx, ex, ey, ez, dx, dy, dz, focusDistance, touched);
-            if (ctx.steps <= 0) {
-                break;
+            double ex = eye.getX();
+            double ey = eye.getY();
+            double ez = eye.getZ();
+            int focusDistance = effectiveScanRadius(player, world) * 16;
+            for (int[] offset : FOCUS_RAY_OFFSETS) {
+                double yaw = Math.toRadians(eye.getYaw()) + Math.toRadians(offset[0]);
+                double pitch = Math.toRadians(eye.getPitch()) + Math.toRadians(offset[1]);
+                double cosPitch = Math.cos(pitch);
+                double dx = -Math.sin(yaw) * cosPitch;
+                double dy = -Math.sin(pitch);
+                double dz = Math.cos(yaw) * cosPitch;
+                traceRay(ctx, ex, ey, ez, dx, dy, dz, focusDistance, touched);
+                if (ctx.steps <= 0) {
+                    break;
+                }
             }
-        }
 
-        // The player's surroundings must stay real, or nearby mobs get hidden inside fake stone.
-        if (state.bubbleMoved(eye.getBlockX(), eye.getBlockY(), eye.getBlockZ())) {
-            addBubble(world, worldSettings, ex, ey, ez, touched);
+            // The player's surroundings must stay real, or nearby mobs get hidden inside fake stone.
+            if (state.bubbleMoved(eye.getBlockX(), eye.getBlockY(), eye.getBlockZ())) {
+                addBubble(world, worldSettings, ex, ey, ez, touched);
+            }
+            revealAll(player, state, world, worldSettings, touched, depthLimit);
+        } finally {
+            ctx.release();
         }
-        revealAll(player, state, world, worldSettings, touched, depthLimit);
     }
 
     // Marks every unearned cell of the map within the depth limit as earned and sends it.
@@ -526,49 +796,74 @@ public final class RaytraceEngine {
         int centerChunkX = eye.getBlockX() >> 4;
         int centerChunkZ = eye.getBlockZ() >> 4;
 
-        // Hide and forget anything outside render distance to keep memory bounded.
-        Set<CellPos> outside = state.forgetOutside(centerChunkX, centerChunkZ, scanRadiusChunks);
-        if (!outside.isEmpty()) {
-            sendCellChanges(player, state, world, worldSettings, new ArrayList<>(outside), false);
-        }
+        // Forget anything outside render distance to keep memory bounded. Nothing is sent: the player cannot see it from here.
+        state.forgetOutside(centerChunkX, centerChunkZ, scanRadiusChunks);
 
         int maxDistanceBlocks = scanRadiusChunks * 16;
         RayPlan plan = rayPlan(scanSettings.size(), maxDistanceBlocks);
-        long deadline = System.nanoTime() + budgetNanos;
-        RayContext ctx = new RayContext(world, worldSettings, scanSettings, scanSettings.maxStepsPerScan(), deadline);
-        LongIntMap touched = state.scanTouched;
-        touched.clear();
+        long now = System.nanoTime();
+        long deadline = now + budgetNanos;
+        // The rays get 70% of the scan; the rest is kept for filling open air, so the fill never pushes a scan over its budget.
+        boolean fill = fillsOpenAir(scanSettings);
+        long raysDeadline = fill ? now + budgetNanos * 7 / 10 : deadline;
+        int raySteps = fill ? scanSettings.maxStepsPerScan() * 7 / 10 : scanSettings.maxStepsPerScan();
+        RayContext ctx = state.scanContext == null ? (state.scanContext = new RayContext(world, worldSettings, scanSettings, raySteps, raysDeadline)) : state.scanContext.reset(world, worldSettings, scanSettings, raySteps, raysDeadline);
+        try {
+            LongIntMap touched = state.scanTouched;
+            touched.clear();
 
-        double ex = eye.getX();
-        double ey = eye.getY();
-        double ez = eye.getZ();
+            double ex = eye.getX();
+            double ey = eye.getY();
+            double ez = eye.getZ();
 
-        // Cast in slices: a scan that runs out stops, and the next one carries on from the next ray.
-        int count = plan.count();
-        int start = state.rayCursor() % count;
-        boolean idle = state.refinePass() > 0;
-        // A pass that is already complete is not cast again: the scan only runs on for deferred reveals or for the frontier.
-        int toCast = Math.max(0, count - state.rayProgress());
-        if (toCast == 0 && !idle) {
-            // A moving player whose scan only ran on for deferred reveals: start the next pass.
-            state.restartPass();
-            toCast = count;
+            // Cast in slices: a scan that runs out stops, and the next one carries on from the next ray.
+            int count = plan.count();
+            int start = state.rayCursor() % count;
+            boolean idle = state.refinePass() > 0;
+            // A pass that is already complete is not cast again: the scan only runs on for deferred reveals or for the frontier.
+            int toCast = Math.max(0, count - state.rayProgress());
+            if (toCast == 0 && !idle && !state.lastScanStill()) {
+                // A moving player whose scan only ran on for deferred reveals: start the next pass. A player standing still whose scan
+                // only runs on for the fill casts nothing more (the idle passes come after it), or the scans would never end.
+                state.restartPass();
+                toCast = count;
+            }
+            boolean newPass = state.rayProgress() == 0 && toCast > 0;
+            double frontierDistance = frontierDistance(scanSettings.size(), plan);
+            if (idle) {
+                ctx.setView(ex, ey, ez, eye.getYaw(), eye.getPitch());
+                ctx.seedState = state;
+                ctx.seedDistance = frontierDistance;
+            }
+            double[] offset = REFINE_OFFSETS[Math.min(state.refinePass(), REFINE_OFFSETS.length - 1)];
+            if (!idle && plan.frontCount() > 0) {
+                // A moving player: what is on the screen first. The front cone continues from its own cursor with up to 60% of the rays'
+                // time, so the view ahead is swept every scan instead of once per full pass around the player.
+                long frontDeadline = now + (raysDeadline - now) * 6 / 10;
+                ctx.deadline = frontDeadline;
+                int frontCast = castRays(ctx, plan, ex, ey, ez, eye.getYaw(), eye.getPitch(), offset, state.frontCursor(), plan.frontCount(), plan.frontCount(), maxDistanceBlocks, touched);
+                state.advanceFrontCursor(frontCast, plan.frontCount());
+                ctx.deadline = raysDeadline;
+                ctx.timeUp = false;
+            }
+            int cast = castPattern(ctx, plan, ex, ey, ez, eye.getYaw(), eye.getPitch(), offset, start, toCast, maxDistanceBlocks, touched);
+            boolean patternComplete = state.rayProgress() + cast >= count;
+            state.advanceRays(cast, count);
+            state.setPassComplete(patternComplete);
+            ctx.seedState = null;
+
+            boolean frontierLeft = idle && growFrontier(state, ctx, touched, ex, ey, ez, maxDistanceBlocks, frontierDistance);
+            if (fill) {
+                // The fill's share: the rest of the time and steps (whatever the rays left unused carries over too).
+                ctx.deadline = deadline;
+                ctx.timeUp = false;
+                ctx.steps = Math.max(0, ctx.steps) + scanSettings.maxStepsPerScan() - raySteps;
+            }
+            boolean revealBudgetLeft = revealCells(player, state, world, worldSettings, eye, touched, ctx, maxDistanceBlocks, newPass);
+            state.setPendingDeferredReveals(!patternComplete || revealBudgetLeft || frontierLeft);
+        } finally {
+            ctx.release();
         }
-        double frontierDistance = frontierDistance(scanSettings.size(), plan);
-        if (idle) {
-            ctx.setView(ex, ey, ez, eye.getYaw(), eye.getPitch());
-            ctx.seedState = state;
-            ctx.seedDistance = frontierDistance;
-        }
-        double[] offset = REFINE_OFFSETS[Math.min(state.refinePass(), REFINE_OFFSETS.length - 1)];
-        int cast = castPattern(ctx, plan, ex, ey, ez, eye.getYaw(), eye.getPitch(), offset, start, toCast, maxDistanceBlocks, touched);
-        boolean patternComplete = state.rayProgress() + cast >= count;
-        state.advanceRays(cast, count);
-        ctx.seedState = null;
-
-        boolean frontierLeft = idle && growFrontier(state, ctx, touched, ex, ey, ez, maxDistanceBlocks, frontierDistance);
-        boolean revealBudgetLeft = revealCells(player, state, world, worldSettings, eye, touched);
-        state.setPendingDeferredReveals(!patternComplete || revealBudgetLeft || frontierLeft);
     }
 
     // Cells further away than this are wider than half the gap between two neighbouring rays.
@@ -578,21 +873,25 @@ public final class RaytraceEngine {
 
     // Casts up to toCast rays of the pattern, starting at ray start, rotated onto the look direction.
     int castPattern(RayContext ctx, RayPlan plan, double ex, double ey, double ez, float yawDegrees, float pitchDegrees, double[] offset, int start, int toCast, int maxDistance, LongIntMap touched) {
+        return castRays(ctx, plan, ex, ey, ez, yawDegrees, pitchDegrees, offset, start, toCast, plan.count(), maxDistance, touched);
+    }
+
+    // Casts up to toCast rays from ray start on, wrapping at wrapAt (the whole pattern, or just its front part).
+    int castRays(RayContext ctx, RayPlan plan, double ex, double ey, double ez, float yawDegrees, float pitchDegrees, double[] offset, int start, int toCast, int wrapAt, int maxDistance, LongIntMap touched) {
         double pitch = Math.toRadians(pitchDegrees) + offset[1] * plan.pitchStep();
         double cosPitch = Math.cos(pitch);
         double sinPitch = Math.sin(pitch);
         double yaw = Math.toRadians(yawDegrees) + offset[0] * plan.yawStep();
         double cosYaw = Math.cos(yaw);
         double sinYaw = Math.sin(yaw);
-        int count = plan.count();
         int cast = 0;
         while (cast < toCast) {
             if (ctx.exhausted()) {
                 break;
             }
             int index = start + cast;
-            if (index >= count) {
-                index -= count;
+            if (index >= wrapAt) {
+                index %= wrapAt;
             }
             double dx = plan.xs()[index];
             double dy = plan.ys()[index];
@@ -641,7 +940,7 @@ public final class RaytraceEngine {
                 if (distance < minDistance || distance > maxDistance || Double.isNaN(priority) || !holdsHiddenTerrain(ctx, nx, ny, nz)) {
                     continue;
                 }
-                if (touched.get(neighbour, Integer.MAX_VALUE) <= depthLimit || state.isCellVisible(new CellPos(nx, ny, nz, gridSize)) || reachCell(state, ctx, touched, ex, ey, ez, nx, ny, nz, depthLimit, neighbour)) {
+                if (touched.get(neighbour, Integer.MAX_VALUE) <= depthLimit || state.isCellVisible(nx, ny, nz, gridSize) || reachCell(state, ctx, touched, ex, ey, ez, nx, ny, nz, depthLimit, neighbour)) {
                     state.enqueueFrontier(neighbour, priority);
                 } else if (ctx.exhausted()) {
                     // The budget ran out part-way through this cell's rays: test it again later.
@@ -752,8 +1051,11 @@ public final class RaytraceEngine {
         int minZ = cellZ * gridSize;
         int maxY = Math.min(ctx.maxY, cellY * gridSize + gridSize);
         ctx.steps -= gridSize * gridSize * gridSize;
-        double[] eye = {ex, ey, ez};
-        long[] faces = new long[64];
+        // Kept on the context and reused for every cell of the scan.
+        long[] faces = ctx.faceBuffer;
+        if (faces == null) {
+            faces = ctx.faceBuffer = new long[64];
+        }
         int found = 0;
         for (int x = minX; x < minX + gridSize; x++) {
             for (int z = minZ; z < minZ + gridSize; z++) {
@@ -767,12 +1069,13 @@ public final class RaytraceEngine {
                     if (!ctx.occludes(chunk, x, y, z)) {
                         continue;
                     }
-                    int[] voxel = {x, y, z};
                     for (int axis = 0; axis < 3; axis++) {
                         int side;
-                        if (eye[axis] < voxel[axis]) {
+                        double eyeAt = axis == 0 ? ex : (axis == 1 ? ey : ez);
+                        int voxelAt = axis == 0 ? x : (axis == 1 ? y : z);
+                        if (eyeAt < voxelAt) {
                             side = -1;
-                        } else if (eye[axis] > voxel[axis] + 1) {
+                        } else if (eyeAt > voxelAt + 1) {
                             side = 1;
                         } else {
                             continue;
@@ -789,6 +1092,7 @@ public final class RaytraceEngine {
                         }
                         if (found == faces.length) {
                             faces = Arrays.copyOf(faces, found * 2);
+                            ctx.faceBuffer = faces;
                         }
                         // The block's offsets inside the cell (16 bits each), the axis and the side.
                         faces[found++] = ((long) (x - minX) << 40) | ((long) (z - minZ) << 24) | ((long) (y - minY) << 8) | ((long) axis << 1) | (side > 0 ? 1L : 0L);
@@ -838,27 +1142,57 @@ public final class RaytraceEngine {
     }
 
     // Reveals cells reached through at most grids.entities.occlusion-blocks; near cells first.
-    private boolean revealCells(Player player, PlayerState state, World world, WorldSettings worldSettings, Location eye, LongIntMap touched) {
+    private boolean revealCells(Player player, PlayerState state, World world, WorldSettings worldSettings, Location eye, LongIntMap touched, RayContext ctx, int maxDistance, boolean newPass) {
         GridSettings.BlockGrid scanSettings = config.blockGrid();
         int gridSize = scanSettings.size();
         int cellCost = gridSize * gridSize * gridSize;
         long blockBudget = Math.max(scanSettings.maxRevealedBlocksPerScan(), cellCost);
         int depthLimit = config.entityGrid().occlusionBlocks();
 
-        List<CellPos> candidates = new ArrayList<>(state.takeDeferredCells());
+        boolean fill = fillsOpenAir(scanSettings);
+        // Cells already real that a ray reached again are looked at by the fill only once the eye has moved since the last such
+        // look: a player standing still would otherwise queue the same cells scan after scan, and the scans would never stop.
+        boolean reoffer = fill && state.reofferDue(newPass);
+        // Cells already carried over once are not carried again: only what this scan's rays found may wait for the next scan.
+        List<CellPos> carried = state.takeDeferredCells();
+        LongIntMap carriedOnce = state.carriedCells;
+        carriedOnce.clear();
+        for (int i = 0, size = carried.size(); i < size; i++) {
+            CellPos cell = carried.get(i);
+            carriedOnce.put(CellPos.pack(cell.cellX(), cell.cellY(), cell.cellZ()), 0);
+        }
+        // The carried list is no longer the state's: it becomes this scan's list of found cells.
+        List<CellPos> found = carried.isEmpty() ? new ArrayList<>() : carried;
         touched.forEach((key, depth) -> {
             if (depth <= depthLimit) {
-                CellPos cell = new CellPos(CellPos.unpackX(key), CellPos.unpackY(key), CellPos.unpackZ(key), gridSize);
-                if (!state.isCellVisible(cell)) {
-                    candidates.add(cell);
+                int cellX = CellPos.unpackX(key);
+                int cellY = CellPos.unpackY(key);
+                int cellZ = CellPos.unpackZ(key);
+                if (!state.isCellVisible(cellX, cellY, cellZ, gridSize)) {
+                    // An object only for a cell that is about to be revealed.
+                    found.add(new CellPos(cellX, cellY, cellZ, gridSize));
+                } else if (reoffer) {
+                    // A cell already real that a ray reached again: from where the player is now its neighbours may be in view
+                    // although they were not from where it was revealed, so the fill looks at them again (queued by key, no object).
+                    state.offerAirFill(key, gridSize);
                 }
             }
         });
-        if (candidates.isEmpty()) {
+        if (fill && !state.hasAirFill()) {
+            // Cells the fill could not see from an earlier spot get another look from here.
+            state.takeFillRetries(gridSize);
+        }
+        if (found.isEmpty() && !(fill && state.hasAirFill())) {
             return false;
         }
+        // The fill keeps a quarter of the blocks for itself: while flying the rays find more than one scan may send, and without its
+        // own share the fill would wait until the player stops, leaving single cubes in the air all the way.
+        long fillShare = fill ? Math.max(cellCost, blockBudget / 4) : 0;
+        long rayBudget = Math.max(cellCost, blockBudget - fillShare);
+        blockBudget -= rayBudget;
+        List<CellPos> candidates = found;
         List<CellPos> ordered = candidates;
-        if ((long) candidates.size() * cellCost > blockBudget) {
+        if ((long) candidates.size() * cellCost > rayBudget) {
             // Nearest cells first.
             double ex = eye.getX();
             double ey = eye.getY();
@@ -883,21 +1217,207 @@ public final class RaytraceEngine {
             if (state.isCellVisible(cell)) {
                 continue;
             }
-            if (blockBudget - cellCost < 0) {
-                // Cap the work per pass; skipped cells are revealed on a later scan.
-                leftover = new ArrayList<>(ordered.subList(i, Math.min(ordered.size(), i + MAX_DEFERRED_CELLS)));
+            if (rayBudget - cellCost < 0) {
+                // Cap the work per pass; the rest found by this scan's rays waits for the next scan (once).
+                leftover = new ArrayList<>();
+                for (int j = i; j < ordered.size() && leftover.size() < MAX_DEFERRED_CELLS; j++) {
+                    CellPos rest = ordered.get(j);
+                    if (carriedOnce.get(CellPos.pack(rest.cellX(), rest.cellY(), rest.cellZ()), -1) < 0) {
+                        leftover.add(rest);
+                    }
+                }
                 break;
             }
-            blockBudget -= cellCost;
+            rayBudget -= cellCost;
             state.markCellVisible(cell);
             revealed.add(cell);
+            if (fill) {
+                state.offerAirFill(cell);
+            }
+        }
+        // Whatever the rays left unused goes to the fill as well.
+        blockBudget += rayBudget;
+        if (fill && blockBudget >= cellCost) {
+            // The gaps the rays left in open air close from the cells just revealed (and from earlier ones still queued).
+            fillOpenAir(state, ctx, eye.getX(), eye.getY(), eye.getZ(), maxDistance, (int) (blockBudget / cellCost), revealed);
         }
         sendCellChanges(player, state, world, worldSettings, revealed, true);
         if (leftover != null) {
             state.setDeferredCells(leftover);
             return true;
         }
+        return fill && (state.hasAirFill() || state.fillRetryDue());
+    }
+
+    // Why the cell holding this block is real or fake for a player, as one line (the /raytrace why command). Runs on the player's thread.
+    public void explainCell(Player player, int blockX, int blockY, int blockZ, java.util.function.Consumer<String> out) {
+        Scheduling.runFor(plugin, player, () -> {
+            PlayerState state = states.get(player.getUniqueId());
+            World world = player.getWorld();
+            if (state == null) {
+                out.accept("no state for " + player.getName());
+                return;
+            }
+            WorldSettings worldSettings = config.worldSettings(world);
+            GridSettings.BlockGrid grid = config.blockGrid();
+            int size = grid.size();
+            int cellX = Math.floorDiv(blockX, size);
+            int cellY = Math.floorDiv(blockY, size);
+            int cellZ = Math.floorDiv(blockZ, size);
+            Location eye = player.getEyeLocation();
+            double ex = eye.getX();
+            double ey = eye.getY();
+            double ez = eye.getZ();
+            if (Math.abs(blockX - ex) > 512 || Math.abs(blockY - ey) > 512 || Math.abs(blockZ - ez) > 512) {
+                // Sight lines are walked block by block: a block far away would stall the server's thread.
+                out.accept("that block is more than 512 blocks from " + player.getName());
+                return;
+            }
+            RayContext ctx = new RayContext(world, worldSettings, grid, 2_000_000, System.nanoTime() + 50_000_000L);
+            StringBuilder line = new StringBuilder();
+            line.append("cell ").append(cellX).append(',').append(cellY).append(',').append(cellZ);
+            line.append(" real=").append(state.isCellVisible(cellX, cellY, cellZ, size));
+            line.append(" hiddenTerrain=").append(holdsHiddenTerrain(ctx, cellX, cellY, cellZ));
+            line.append(" allAir=").append(ctx.isOpenAir(cellX, cellY, cellZ));
+            double cx = cellX * size + size / 2.0;
+            double cy = cellY * size + size / 2.0;
+            double cz = cellZ * size + size / 2.0;
+            line.append(String.format(java.util.Locale.ROOT, " dist=%.1f", Math.sqrt((cx - ex) * (cx - ex) + (cy - ey) * (cy - ey) + (cz - ez) * (cz - ez))));
+            line.append(" centreSeen=").append(ctx.sees(ex, ey, ez, cx, cy, cz));
+            line.append(" fillQueue=").append(state.hasAirFill()).append(" retryDue=").append(state.fillRetryDue());
+            line.append(" neighbours[");
+            for (int[] offset : FACE_NEIGHBOURS) {
+                int fx = cellX - offset[0];
+                int fy = cellY - offset[1];
+                int fz = cellZ - offset[2];
+                // The neighbour on that side, and whether the fill could reveal this cell from it right now.
+                line.append(state.isCellVisible(fx, fy, fz, size) ? 'R' : 'f').append(ctx.isOpenAir(fx, fy, fz) ? 'a' : 'm');
+                line.append(seesSharedFace(ctx, ex, ey, ez, cellX, cellY, cellZ, offset, true, 0) ? '+' : '-').append(' ');
+            }
+            line.append(']');
+            // The column's cutoffs: the chunk packet masks below maskTop, a reveal sends real blocks below revealTop.
+            int column = ((blockX & 15) << 4) | (blockZ & 15);
+            CeilingEntry packetEntry = ceilingCache.get(new CeilingKey(world.getUID(), blockX >> 4, blockZ >> 4));
+            CeilingEntry point = pointEntry(world, worldSettings, blockX >> 4, blockZ >> 4);
+            line.append(" chunkLoaded=").append(NmsBlockReader.chunkAt(world, blockX >> 4, blockZ >> 4) != null);
+            line.append(" packetMask=").append(packetEntry == null ? "-" : packetEntry.ceilings()[column] + "/" + packetEntry.oreCeilings()[column]);
+            line.append(" revealTop=").append(hardCeiling(world, worldSettings, point, blockX, blockZ));
+            out.accept(line.toString());
+        });
+    }
+
+    // The largest cell the open-air fill works with: bigger cells are few and wide, and the rays alone close them.
+    static final int MAX_FILL_CELL_SIZE = 8;
+
+    // Whether the open-air fill runs: for cells no bigger than 8x8x8. A 9-block cell or more would not even fit a chunk evenly.
+    static boolean fillsOpenAir(GridSettings.BlockGrid grid) {
+        return grid.size() <= MAX_FILL_CELL_SIZE;
+    }
+
+    // Where on a face the fill aims: its middle, then (allQuarters) the middles of its four quarters.
+    private static final double[][] FACE_SAMPLES = {{0.5, 0.5}, {0.25, 0.25}, {0.75, 0.25}, {0.25, 0.75}, {0.75, 0.75}};
+
+    // Whether the eye sees the face of cell (nx, ny, nz) that the offset points back across: a hair inside the cell, so the block
+    // aimed at is the one on that face, and the line reaches it from the open side or not at all.
+    private static boolean seesSharedFace(RayContext ctx, double ex, double ey, double ez, int nx, int ny, int nz, int[] offset, boolean allQuarters, int allowed) {
+        int gridSize = ctx.gridSize;
+        int axis = offset[0] != 0 ? 0 : (offset[1] != 0 ? 1 : 2);
+        int cellOnAxis = axis == 0 ? nx : (axis == 1 ? ny : nz);
+        double plane = offset[axis] > 0 ? cellOnAxis * gridSize + 0.01 : (cellOnAxis + 1) * gridSize - 0.01;
+        int u = (axis + 1) % 3;
+        int v = (axis + 2) % 3;
+        double baseU = (u == 0 ? nx : (u == 1 ? ny : nz)) * (double) gridSize;
+        double baseV = (v == 0 ? nx : (v == 1 ? ny : nz)) * (double) gridSize;
+        int samples = allQuarters ? FACE_SAMPLES.length : 1;
+        for (int i = 0; i < samples; i++) {
+            double pu = baseU + FACE_SAMPLES[i][0] * gridSize;
+            double pv = baseV + FACE_SAMPLES[i][1] * gridSize;
+            double px = axis == 0 ? plane : (u == 0 ? pu : pv);
+            double py = axis == 1 ? plane : (u == 1 ? pu : pv);
+            double pz = axis == 2 ? plane : (u == 2 ? pu : pv);
+            if (ctx.sees(ex, ey, ez, px, py, pz, allowed)) {
+                return true;
+            }
+        }
         return false;
+    }
+
+    private static final int[][] FACE_NEIGHBOURS = {{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}};
+
+    // Spreads from revealed cells through open air: a hidden face neighbour that holds nothing but air and whose centre the eye sees
+    // (through at most the occlusion grace, like every ray) turns real as well and spreads further; a neighbour that is not all air
+    // turns real when the eye sees the face it shows the revealed cell on a clear line, and spreads further the same way. This closes
+    // the single fake cubes the rays miss between them in caverns; rock behind what is in sight, ores in it and anything not in sight
+    // stay as they are. Bounded by the scan's time,
+    // steps and block budget; whatever is left continues on the next scan.
+    void fillOpenAir(PlayerState state, RayContext ctx, double ex, double ey, double ez, int maxDistance, int maxCells, List<CellPos> into) {
+        int gridSize = ctx.gridSize;
+        int added = 0;
+        double maxDistanceSq = (double) maxDistance * maxDistance;
+        while (added < maxCells && state.hasAirFill()) {
+            if (ctx.exhausted()) {
+                return;
+            }
+            long from = state.pollAirFill();
+            int fromX = CellPos.unpackX(from);
+            int fromY = CellPos.unpackY(from);
+            int fromZ = CellPos.unpackZ(from);
+            // Whether the cell it spreads from is all air (0 not read yet, 1 yes, -1 no).
+            int fromOpen = 0;
+            for (int[] offset : FACE_NEIGHBOURS) {
+                int nx = fromX + offset[0];
+                int ny = fromY + offset[1];
+                int nz = fromZ + offset[2];
+                if (state.isCellVisible(nx, ny, nz, gridSize) || !holdsHiddenTerrain(ctx, nx, ny, nz)) {
+                    continue;
+                }
+                double cx = nx * gridSize + gridSize / 2.0;
+                double cy = ny * gridSize + gridSize / 2.0;
+                double cz = nz * gridSize + gridSize / 2.0;
+                double dx = cx - ex;
+                double dy = cy - ey;
+                double dz = cz - ez;
+                // Cheapest test first: the distance, then the cell's blocks, then the sight line.
+                if (dx * dx + dy * dy + dz * dz > maxDistanceSq) {
+                    continue;
+                }
+                boolean open = ctx.isOpenAir(nx, ny, nz);
+                if (open) {
+                    // All air: its centre (with the occlusion grace, like a ray), or else the middle of the face it shares with the
+                    // open cell on a clear line (a ledge can hide the centre while the rest of the cell is in plain view).
+                    if (!ctx.sees(ex, ey, ez, cx, cy, cz) && !seesSharedFace(ctx, ex, ey, ez, nx, ny, nz, offset, false, 0)) {
+                        // Out of sight from here only: looked at again once the eye has moved.
+                        state.addFillRetry(from);
+                        continue;
+                    }
+                } else {
+                    // Not all air (a spike tip, a ledge, lava): it turns real when the eye sees the face it shows the revealed cell -
+                    // its middle or a quarter point - on a clear line: no grace through thin walls, and the line reaches that face only
+                    // through air, so a cell behind rock never opens this way. Chains of such cells (a rough nether roof, spike after
+                    // spike) close one after another, which rays alone leave as single cubes.
+                    if (!seesSharedFace(ctx, ex, ey, ez, nx, ny, nz, offset, true, 0)) {
+                        if (fromOpen == 0) {
+                            fromOpen = ctx.isOpenAir(fromX, fromY, fromZ) ? 1 : -1;
+                        }
+                        // Worth another look from elsewhere only next to open air; behind rock it stays hidden from everywhere near.
+                        if (fromOpen > 0) {
+                            state.addFillRetry(from);
+                        }
+                        continue;
+                    }
+                }
+                CellPos neighbour = new CellPos(nx, ny, nz, gridSize);
+                state.markCellVisible(neighbour);
+                into.add(neighbour);
+                state.offerAirFill(CellPos.pack(nx, ny, nz), gridSize);
+                added++;
+                if (ctx.exhausted() || added >= maxCells) {
+                    // Its other neighbours are looked at on the next scan.
+                    state.requeueAirFill(from, gridSize);
+                    return;
+                }
+            }
+        }
     }
 
     private static double distanceSquared(CellPos cell, double ex, double ey, double ez, int gridSize) {
@@ -907,7 +1427,7 @@ public final class RaytraceEngine {
         return dx * dx + dy * dy + dz * dz;
     }
 
-    // Server and client view distance (whichever is smaller), plus a one-chunk margin, clamped to ABSOLUTE_MAX_RADIUS_CHUNKS.
+    // Server and client view distance (whichever is smaller), plus grids.blocks.extra-view-chunks, clamped to ABSOLUTE_MAX_RADIUS_CHUNKS.
     private int effectiveScanRadius(Player player, World world) {
         int serverViewDistance = world.getViewDistance();
         int clientViewDistance;
@@ -917,21 +1437,23 @@ public final class RaytraceEngine {
             // Not available on every server version; the server's view distance is a fine substitute.
             clientViewDistance = serverViewDistance;
         }
-        int radius = Math.min(serverViewDistance, clientViewDistance) + VIEW_DISTANCE_MARGIN_CHUNKS;
+        int radius = Math.min(serverViewDistance, clientViewDistance) + config.blockGrid().extraViewChunks();
         return Math.max(2, Math.min(radius, ABSOLUTE_MAX_RADIUS_CHUNKS));
     }
 
     // Everything one scan needs: a per-scan chunk cache, direct block reads and the scan's step and time budget.
+    // A player keeps one for its scans and one for its look-direction pass, reset before each use (tick thread only), so neither
+    // allocates its chunk cache again every scan or every tick.
     final class RayContext {
-        final World world;
-        final int minY;
-        final int maxY;
-        final int maskCeilingY;
-        final int gridSize;
-        final int grace;
-        final boolean direct;
-        final Object chunkSource;
-        final UUID worldId;
+        World world;
+        int minY;
+        int maxY;
+        int maskCeilingY;
+        int gridSize;
+        int grace;
+        boolean direct;
+        Object chunkSource;
+        UUID worldId;
         long deadline;
         int steps;
         boolean timeUp;
@@ -977,8 +1499,18 @@ public final class RaytraceEngine {
         private final Object[] slotChunk = new Object[SLOTS];
         private final int[] slotTop = new int[SLOTS];
 
+        WorldSettings worldSettings;
+        // The exposed faces of the cell the frontier aims at, reused for every cell of the scan.
+        long[] faceBuffer;
+
         RayContext(World world, WorldSettings worldSettings, GridSettings.BlockGrid grid, int stepBudget, long deadline) {
+            reset(world, worldSettings, grid, stepBudget, deadline);
+        }
+
+        // Ready for a new scan: settings and budget as given, an empty chunk cache (nothing from the last scan carries over).
+        RayContext reset(World world, WorldSettings worldSettings, GridSettings.BlockGrid grid, int stepBudget, long deadline) {
             this.world = world;
+            this.worldSettings = worldSettings;
             this.minY = world.getMinHeight();
             this.maxY = world.getMaxHeight();
             this.maskCeilingY = worldSettings.maskCeilingY();
@@ -989,6 +1521,19 @@ public final class RaytraceEngine {
             this.worldId = world.getUID();
             this.deadline = deadline;
             this.steps = stepBudget;
+            this.timeUp = false;
+            this.seedState = null;
+            this.seedDistance = Double.MAX_VALUE;
+            release();
+            return this;
+        }
+
+        // Empties the chunk cache: a kept context must not hold chunks the server has unloaded since (a player standing still
+        // for minutes runs no scan that would replace them).
+        void release() {
+            Arrays.fill(slotUsed, false);
+            Arrays.fill(slotChunk, null);
+            seedState = null;
         }
 
         boolean exhausted() {
@@ -1014,14 +1559,26 @@ public final class RaytraceEngine {
                 chunk = Boolean.TRUE;
             } else if (direct) {
                 chunk = NmsBlockReader.chunkAt(chunkSource, chunkX, chunkZ);
+            } else if (!Scheduling.ownsChunk(world, chunkX, chunkZ)) {
+                // Another region's chunk (Folia) cannot be read here: like an unloaded one, rays stop and nothing in it is earned.
+                chunk = null;
             } else {
                 chunk = world.isChunkLoaded(chunkX, chunkZ) ? world.getChunkAt(chunkX, chunkZ) : null;
             }
             slotUsed[slot] = true;
             slotKey[slot] = key;
             slotChunk[slot] = chunk;
-            // Cells above the highest masked block of a chunk hold no hidden terrain, so rays do not record them.
-            int bound = peekMaxHard(worldId, chunkX, chunkZ);
+            // Cells above the highest masked block of a chunk hold no hidden terrain, so rays do not record them. The bound comes from the
+            // short-lived ceiling entry (re-read from the live height map every few seconds), not the long-kept one: ground raised since
+            // (a filled-in pit, a build) is masked at once, so the scan must be allowed to reveal it at once too.
+            CeilingEntry entry = chunk != null && testTerrain == null ? pointEntry(world, worldSettings, chunkX, chunkZ) : null;
+            int bound = entry != null ? entry.maxHard() : peekMaxHard(worldId, chunkX, chunkZ);
+            if (chunk != null && testTerrain == null && bound != Integer.MAX_VALUE) {
+                SentTops tops = sentTops(worldId, chunkX, chunkZ);
+                if (tops != null && tops.highMax > bound) {
+                    bound = tops.highMax;
+                }
+            }
             slotTop[slot] = Math.min(maskCeilingY, bound);
             return slot;
         }
@@ -1034,6 +1591,133 @@ public final class RaytraceEngine {
                 return NmsBlockReader.isOccluding(chunk, x & 15, y, z & 15);
             }
             return ((Chunk) chunk).getBlock(x & 15, y, z & 15).getType().isOccluding();
+        }
+
+        boolean isAir(Object chunk, int x, int y, int z) {
+            if (testTerrain != null) {
+                return !testTerrain.solid(x, y, z);
+            }
+            if (direct) {
+                return NmsBlockReader.isAirState(NmsBlockReader.stateAt(chunk, x & 15, y, z & 15));
+            }
+            return ((Chunk) chunk).getBlock(x & 15, y, z & 15).getType().isAir();
+        }
+
+        // Whether every block of the cell is air; an unloaded chunk counts as not. Each block read costs a step.
+        boolean isOpenAir(int cellX, int cellY, int cellZ) {
+            int minX = cellX * gridSize;
+            int minZ = cellZ * gridSize;
+            int fromY = Math.max(cellY * gridSize, minY);
+            int toY = Math.min(cellY * gridSize + gridSize, maxY);
+            if (fromY >= toY) {
+                return false;
+            }
+            if (direct && 16 % gridSize == 0) {
+                // A cell this size lies inside one section. In a cavern most sections are nothing but air, which the server
+                // already counts: one call answers for the whole cell instead of reading its blocks.
+                Object chunk = slotChunk[slot(minX >> 4, minZ >> 4)];
+                if (chunk == null) {
+                    return false;
+                }
+                steps--;
+                if (NmsBlockReader.sectionHasOnlyAir(chunk, fromY)) {
+                    return true;
+                }
+            }
+            steps -= gridSize * gridSize * gridSize;
+            for (int x = minX; x < minX + gridSize; x++) {
+                for (int z = minZ; z < minZ + gridSize; z++) {
+                    Object chunk = slotChunk[slot(x >> 4, z >> 4)];
+                    if (chunk == null) {
+                        return false;
+                    }
+                    for (int y = fromY; y < toY; y++) {
+                        if (!isAir(chunk, x, y, z)) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            return true;
+        }
+
+        // Whether the eye sees a point: at most the occlusion grace in solid blocks on the line, the point's own block not counted.
+        // An unloaded chunk on the way blocks the view.
+        boolean sees(double ex, double ey, double ez, double tx, double ty, double tz) {
+            return sees(ex, ey, ez, tx, ty, tz, grace);
+        }
+
+        // The same with its own allowance of solid blocks on the line (0: a clear line of sight).
+        boolean sees(double ex, double ey, double ez, double tx, double ty, double tz, int allowed) {
+            double dx = tx - ex;
+            double dy = ty - ey;
+            double dz = tz - ez;
+            double length = Math.sqrt(dx * dx + dy * dy + dz * dz);
+            if (length < 1.0e-6) {
+                return true;
+            }
+            dx /= length;
+            dy /= length;
+            dz /= length;
+            int x = BlockRay.floor(ex);
+            int y = BlockRay.floor(ey);
+            int z = BlockRay.floor(ez);
+            int targetX = BlockRay.floor(tx);
+            int targetY = BlockRay.floor(ty);
+            int targetZ = BlockRay.floor(tz);
+            int stepX = dx > 0 ? 1 : (dx < 0 ? -1 : 0);
+            int stepY = dy > 0 ? 1 : (dy < 0 ? -1 : 0);
+            int stepZ = dz > 0 ? 1 : (dz < 0 ? -1 : 0);
+            double tDeltaX = stepX == 0 ? Double.MAX_VALUE : Math.abs(1.0 / dx);
+            double tDeltaY = stepY == 0 ? Double.MAX_VALUE : Math.abs(1.0 / dy);
+            double tDeltaZ = stepZ == 0 ? Double.MAX_VALUE : Math.abs(1.0 / dz);
+            double tMaxX = stepX > 0 ? (x + 1 - ex) / dx : (stepX < 0 ? (ex - x) / -dx : Double.MAX_VALUE);
+            double tMaxY = stepY > 0 ? (y + 1 - ey) / dy : (stepY < 0 ? (ey - y) / -dy : Double.MAX_VALUE);
+            double tMaxZ = stepZ > 0 ? (z + 1 - ez) / dz : (stepZ < 0 ? (ez - z) / -dz : Double.MAX_VALUE);
+            int solids = 0;
+            boolean first = true;
+            // The section last looked at and whether it is nothing but air (then its blocks are not read).
+            long sectionKey = Long.MIN_VALUE;
+            boolean sectionAir = false;
+            Object chunk = null;
+            while (true) {
+                if (x == targetX && y == targetY && z == targetZ) {
+                    return true;
+                }
+                if (!first && y >= minY && y < maxY) {
+                    long key = CellPos.pack(x >> 4, y >> 4, z >> 4);
+                    if (key != sectionKey) {
+                        sectionKey = key;
+                        chunk = slotChunk[slot(x >> 4, z >> 4)];
+                        sectionAir = direct && chunk != null && NmsBlockReader.sectionHasOnlyAir(chunk, y);
+                    }
+                    if (chunk == null || (!sectionAir && occludes(chunk, x, y, z) && ++solids > allowed)) {
+                        return false;
+                    }
+                }
+                first = false;
+                if (--steps <= 0) {
+                    return false;
+                }
+                double t;
+                if (tMaxX <= tMaxY && tMaxX <= tMaxZ) {
+                    x += stepX;
+                    t = tMaxX;
+                    tMaxX += tDeltaX;
+                } else if (tMaxY <= tMaxZ) {
+                    y += stepY;
+                    t = tMaxY;
+                    tMaxY += tDeltaY;
+                } else {
+                    z += stepZ;
+                    t = tMaxZ;
+                    tMaxZ += tDeltaZ;
+                }
+                if (t > length + 1.0) {
+                    // Numerically past the point without landing in its block: it lies right on an edge, which the walk saw.
+                    return true;
+                }
+            }
         }
 
         // Self-check only: a made-up world, every chunk loaded, solid where this says so.
@@ -1084,6 +1768,13 @@ public final class RaytraceEngine {
         Object chunk = null;
         int chunkTop = maskCeilingY;
         double t = 0.0;
+        // The section the ray is in and whether it is nothing but air: such a section needs no block reads at all.
+        boolean sectionCheck = ctx.direct;
+        int sectionY = Integer.MIN_VALUE;
+        boolean sectionAir = false;
+        // The cell last recorded and its depth: the blocks of one cell come in a row, so the map is written once per cell, not per block.
+        long lastCell = Long.MIN_VALUE;
+        int lastDepth = Integer.MAX_VALUE;
 
         while (true) {
             if (y >= minY && y < maxY) {
@@ -1099,9 +1790,14 @@ public final class RaytraceEngine {
                         // Outside loaded chunks - the client cannot see beyond them anyway.
                         return;
                     }
+                    sectionY = Integer.MIN_VALUE;
+                }
+                if (sectionCheck && (y >> 4) != sectionY) {
+                    sectionY = y >> 4;
+                    sectionAir = NmsBlockReader.sectionHasOnlyAir(chunk, y);
                 }
                 boolean occluding = false;
-                if (!firstVoxel) {
+                if (!firstVoxel && !sectionAir) {
                     occluding = ctx.occludes(chunk, x, y, z);
                     if (occluding) {
                         depth++;
@@ -1112,7 +1808,11 @@ public final class RaytraceEngine {
                     int cellY = Math.floorDiv(y, gridSize);
                     int cellZ = Math.floorDiv(z, gridSize);
                     long cellKey = CellPos.pack(cellX, cellY, cellZ);
-                    touched.putMin(cellKey, depth);
+                    if (cellKey != lastCell || depth < lastDepth) {
+                        touched.putMin(cellKey, depth);
+                        lastCell = cellKey;
+                        lastDepth = depth;
+                    }
                     if (occluding && depth == 1 && ctx.seedState != null && t >= ctx.seedDistance) {
                         // The first surface this ray met, far enough away that neighbouring cells may lie between two pattern rays.
                         double priority = ctx.frontierPriority(cellX, cellY, cellZ);
@@ -1214,6 +1914,33 @@ public final class RaytraceEngine {
         }
     }
 
+    // The cells ordered by chunk column, then section, then position, so neighbours come one after another.
+    static List<CellPos> bySection(List<CellPos> cells) {
+        if (cells.size() < 2) {
+            return cells;
+        }
+        List<CellPos> ordered = new ArrayList<>(cells);
+        ordered.sort(SECTION_ORDER);
+        return ordered;
+    }
+
+    private static final java.util.Comparator<CellPos> SECTION_ORDER = (a, b) -> {
+        int c = Integer.compare(a.minBlockX() >> 4, b.minBlockX() >> 4);
+        if (c == 0) {
+            c = Integer.compare(a.minBlockZ() >> 4, b.minBlockZ() >> 4);
+        }
+        if (c == 0) {
+            c = Integer.compare(a.minBlockY() >> 4, b.minBlockY() >> 4);
+        }
+        if (c == 0) {
+            c = Integer.compare(a.minBlockY(), b.minBlockY());
+        }
+        if (c == 0) {
+            c = Integer.compare(a.minBlockX(), b.minBlockX());
+        }
+        return c != 0 ? c : Integer.compare(a.minBlockZ(), b.minBlockZ());
+    };
+
     // Sends the real blocks of these cells (reveal, cells already earned) or their fake blocks (hide).
     private void sendCellChanges(Player player, PlayerState state, World world, WorldSettings worldSettings, List<CellPos> cells, boolean reveal) {
         if (cells.isEmpty()) {
@@ -1242,17 +1969,27 @@ public final class RaytraceEngine {
         }
         int minY = world.getMinHeight();
         Map<Long, SectionChanges> sections = new HashMap<>();
+        // Neighbouring cells are handled together: sorted by section, a run of them shares one chunk lookup, one ceiling
+        // entry and one section entry, and each block costs only its own read (no lookup or boxing per block).
+        List<CellPos> ordered = bySection(cells);
+        // The fake block per Y, filled as it is needed; one array for the whole batch.
+        Object[] fakeStates = new Object[world.getMaxHeight() - minY];
+        int lastChunkX = Integer.MIN_VALUE;
+        int lastChunkZ = Integer.MIN_VALUE;
+        Object chunk = null;
+        CeilingEntry entry = null;
+        SentTops tops = null;
+        long currentKey = Long.MIN_VALUE;
+        SectionChanges current = null;
+        long[] blockEntities = null;
+        int blockEntityCount = 0;
+        UUID worldId = world.getUID();
 
-        for (CellPos cell : cells) {
+        for (CellPos cell : ordered) {
             int baseX = cell.minBlockX();
             int baseY = cell.minBlockY();
             int baseZ = cell.minBlockZ();
             int size = cell.size();
-            int lastChunkX = Integer.MIN_VALUE;
-            int lastChunkZ = Integer.MIN_VALUE;
-            Object chunk = null;
-            CeilingEntry entry = null;
-            Object[] fakeStates = new Object[size];
             for (int x = baseX; x < baseX + size; x++) {
                 for (int z = baseZ; z < baseZ + size; z++) {
                     int chunkX = x >> 4;
@@ -1263,24 +2000,28 @@ public final class RaytraceEngine {
                         // Never load or generate a chunk here; the chunk mask fills it in when sent.
                         chunk = NmsBlockReader.chunkAt(source, chunkX, chunkZ);
                         entry = chunk == null ? null : pointEntry(world, worldSettings, chunkX, chunkZ);
+                        tops = chunk == null || !reveal ? null : sentTops(worldId, chunkX, chunkZ);
                     }
                     if (chunk == null) {
                         continue;
                     }
+                    int column = ((x & 15) << 4) | (z & 15);
                     int ceiling = hardCeiling(world, worldSettings, entry, x, z);
-                    if (ceiling <= minY) {
+                    int top = tops == null ? ceiling : Math.max(ceiling, Math.min(tops.highHard[column], world.getMaxHeight()));
+                    int soil = reveal || entry == null ? ceiling : Math.min(ceiling, entry.ceilings()[column]);
+                    if (top <= minY) {
                         continue;
                     }
                     int fromY = Math.max(baseY, minY);
-                    int toY = Math.min(baseY + size, ceiling);
+                    int toY = Math.min(baseY + size, top);
                     for (int y = fromY; y < toY; y++) {
-                        Object fake = fakeStates[y - baseY];
+                        Object fake = fakeStates[y - minY];
                         if (fake == null) {
                             fake = fakeBlockStateFor(worldSettings, y);
                             if (fake == null) {
                                 return false;
                             }
-                            fakeStates[y - baseY] = fake;
+                            fakeStates[y - minY] = fake;
                         }
                         Object newState = fake;
                         if (reveal) {
@@ -1288,18 +2029,38 @@ public final class RaytraceEngine {
                             if (newState == null) {
                                 return false;
                             }
-                            if (newState == fake) {
+                            if (newState == fake && y < ceiling) {
                                 // The client already shows exactly this block.
+                                continue;
+                            }
+                            if (NmsBlockReader.hasBlockEntity(newState)) {
+                                if (blockEntities == null) {
+                                    blockEntities = new long[16];
+                                } else if (blockEntityCount == blockEntities.length) {
+                                    blockEntities = Arrays.copyOf(blockEntities, blockEntityCount * 2);
+                                }
+                                blockEntities[blockEntityCount++] = CellPos.pack(x, y, z);
+                            }
+                        } else if (y >= soil) {
+                            Object real = NmsBlockReader.stateAt(chunk, x & 15, y, z & 15);
+                            if (real == null) {
+                                return false;
+                            }
+                            if (!NmsBlockReader.isSensitiveBlockState(real)) {
                                 continue;
                             }
                         }
                         long key = CellPos.pack(x >> 4, y >> 4, z >> 4);
-                        SectionChanges section = sections.get(key);
-                        if (section == null) {
-                            section = new SectionChanges(x >> 4, y >> 4, z >> 4);
-                            sections.put(key, section);
+                        if (key != currentKey) {
+                            // Only when the section changes: once per cell or run of cells, not once per block.
+                            current = sections.get(key);
+                            if (current == null) {
+                                current = new SectionChanges(x >> 4, y >> 4, z >> 4);
+                                sections.put(key, current);
+                            }
+                            currentKey = key;
                         }
-                        section.add(x, y, z, newState);
+                        current.add(x, y, z, newState);
                     }
                 }
             }
@@ -1316,14 +2077,28 @@ public final class RaytraceEngine {
             }
             packets.add(packet);
         }
+        for (int i = 0; i < blockEntityCount; i++) {
+            long position = blockEntities[i];
+            int x = CellPos.unpackX(position);
+            int y = CellPos.unpackY(position);
+            int z = CellPos.unpackZ(position);
+            if (!Scheduling.ownsChunk(world, x >> 4, z >> 4)) {
+                continue;
+            }
+            Object update = NmsBlockReader.blockEntityUpdatePacket(NmsBlockReader.chunkAt(source, x >> 4, z >> 4), x, y, z);
+            if (update != null) {
+                packets.add(update);
+            }
+        }
         sendDirectBatch(state, packets);
         return true;
     }
 
     // The Bukkit way: one multi-block change per chunk. Slower, but needs no server internals.
     private void sendCellChangesBukkit(Player player, World world, WorldSettings worldSettings, List<CellPos> cells, boolean reveal) {
-        Map<ChunkXZ, Map<Position, BlockData>> batch = new HashMap<>();
+        Map<ChunkXZ, List<BlockChanges.Change>> batch = new HashMap<>();
         int minY = world.getMinHeight();
+        UUID worldId = world.getUID();
         for (CellPos cell : cells) {
             int baseX = cell.minBlockX();
             int baseY = cell.minBlockY();
@@ -1334,38 +2109,42 @@ public final class RaytraceEngine {
                 for (int z = baseZ; z < baseZ + size; z++) {
                     int chunkZ = z >> 4;
                     int ceiling = hardCeiling(world, worldSettings, x, z);
-                    if (ceiling <= minY) {
+                    SentTops tops = reveal ? sentTops(worldId, chunkX, chunkZ) : null;
+                    int top = tops == null ? ceiling : Math.max(ceiling, Math.min(tops.highHard[((x & 15) << 4) | (z & 15)], world.getMaxHeight()));
+                    if (top <= minY) {
                         continue;
                     }
-                    // Never load or generate a chunk here; the chunk mask fills it in when sent.
-                    if (reveal && !world.isChunkLoaded(chunkX, chunkZ)) {
+                    boolean readable = Scheduling.ownsChunk(world, chunkX, chunkZ) && world.isChunkLoaded(chunkX, chunkZ);
+                    // Never load or generate a chunk here; the chunk mask fills it in when sent. Another region's chunk (Folia) is not readable here and stays fake.
+                    if (reveal && !readable) {
                         continue;
                     }
-                    Map<Position, BlockData> changes = batch.computeIfAbsent(new ChunkXZ(chunkX, chunkZ), ignored -> new HashMap<>());
+                    int soil = reveal || !readable ? ceiling : Math.min(ceiling, effectiveCeiling(world, worldSettings, x, z));
+                    List<BlockChanges.Change> changes = batch.computeIfAbsent(new ChunkXZ(chunkX, chunkZ), ignored -> new ArrayList<>());
                     for (int y = baseY; y < baseY + size; y++) {
-                        if (y < minY || y >= ceiling) {
+                        if (y < minY || y >= top) {
                             continue;
                         }
                         Material fake = worldSettings.fakeBlockFor(y);
                         if (reveal) {
                             Block block = world.getBlockAt(x, y, z);
-                            if (block.getType() == fake) {
+                            if (block.getType() == fake && y < ceiling) {
                                 continue;
                             }
-                            changes.put(Position.block(x, y, z), block.getBlockData());
+                            changes.add(new BlockChanges.Change(x, y, z, block.getBlockData()));
                         } else {
-                            changes.put(Position.block(x, y, z), fakeBlockData(fake));
+                            if (y >= soil && !NmsBlockReader.isSensitiveMaterial(world.getBlockAt(x, y, z).getType())) {
+                                continue;
+                            }
+                            changes.add(new BlockChanges.Change(x, y, z, fakeBlockData(fake)));
                         }
                     }
                 }
             }
         }
-        for (Map<Position, BlockData> changes : batch.values()) {
-            if (changes.isEmpty()) {
-                continue;
-            }
+        for (List<BlockChanges.Change> changes : batch.values()) {
             try {
-                player.sendMultiBlockChange(changes);
+                BlockChanges.send(player, world, changes);
             } catch (RuntimeException exception) {
                 plugin.getLogger().log(Level.FINE, "Failed to send block-change batch to " + player.getName(), exception);
             }
@@ -1439,7 +2218,72 @@ public final class RaytraceEngine {
         index = addDirections(xs, ys, zs, index, BACK_MIN_YAW, BACK_MAX_YAW, counts.back(), counts.vertical());
         double yawStep = Math.toRadians(FRONT_SPAN_DEGREES) / Math.max(1, counts.front() - 1);
         double pitchStep = Math.toRadians(VERTICAL_SPAN_DEGREES) / Math.max(1, counts.vertical() - 1);
-        return new RayPlan(total, xs, ys, zs, yawStep, pitchStep);
+        interleave(xs, ys, zs, total);
+        int frontCount = frontFirst(xs, ys, zs, total);
+        return new RayPlan(total, xs, ys, zs, yawStep, pitchStep, frontCount);
+    }
+
+    // Reorders the rays so that any run of them is spread over every direction: a scan cut short by its time budget
+    // (a player flying fast) then covers the whole view coarsely, instead of one sector fully and the rest not at all.
+    private static void interleave(float[] xs, float[] ys, float[] zs, int count) {
+        if (count < 3) {
+            return;
+        }
+        // A golden-ratio step coprime with the count visits every ray once, in an evenly spread order.
+        int stride = (int) Math.round(count * 0.6180339887);
+        while (gcd(stride, count) != 1) {
+            stride++;
+        }
+        float[] nx = new float[count];
+        float[] ny = new float[count];
+        float[] nz = new float[count];
+        for (int i = 0, from = 0; i < count; i++, from = (from + stride) % count) {
+            nx[i] = xs[from];
+            ny[i] = ys[from];
+            nz[i] = zs[from];
+        }
+        System.arraycopy(nx, 0, xs, 0, count);
+        System.arraycopy(ny, 0, ys, 0, count);
+        System.arraycopy(nz, 0, zs, 0, count);
+    }
+
+    // Moves the rays inside the front cone (facing +Z) to the start, keeping each part's interleaved order. Returns how many there are.
+    private static int frontFirst(float[] xs, float[] ys, float[] zs, int count) {
+        float limit = (float) Math.cos(Math.toRadians(FRONT_CONE_DEGREES));
+        float[] nx = new float[count];
+        float[] ny = new float[count];
+        float[] nz = new float[count];
+        int front = 0;
+        for (int i = 0; i < count; i++) {
+            if (zs[i] >= limit) {
+                nx[front] = xs[i];
+                ny[front] = ys[i];
+                nz[front] = zs[i];
+                front++;
+            }
+        }
+        int next = front;
+        for (int i = 0; i < count; i++) {
+            if (zs[i] < limit) {
+                nx[next] = xs[i];
+                ny[next] = ys[i];
+                nz[next] = zs[i];
+                next++;
+            }
+        }
+        System.arraycopy(nx, 0, xs, 0, count);
+        System.arraycopy(ny, 0, ys, 0, count);
+        System.arraycopy(nz, 0, zs, 0, count);
+        return front;
+    }
+
+    private static int gcd(int a, int b) {
+        while (b != 0) {
+            int t = a % b;
+            a = b;
+            b = t;
+        }
+        return a;
     }
 
     private static int addDirections(float[] xs, float[] ys, float[] zs, int index, double minOffset, double maxOffset, int horizontalRays, int verticalRays) {
@@ -1466,7 +2310,7 @@ public final class RaytraceEngine {
     // Installs the native packet handler on this player's connection. @return true if the handler is in place
     private boolean installNativeHandler(Player player, PlayerState state) {
         try {
-            Object handle = player.getClass().getMethod("getHandle").invoke(player);
+            Object handle = Mappings.method(player.getClass(), "getHandle").invoke(player);
             io.netty.channel.Channel channel = NativeProtocol.channelOf(handle);
             if (channel == null) {
                 throw new IllegalStateException("the player has no network channel");
@@ -1513,6 +2357,8 @@ public final class RaytraceEngine {
             }
             return;
         }
+        // No bundle: measured on 26.2, block changes sent inside one bundle often never showed on the client (cubes that stayed
+        // fake although the plugin had sent them real), while the same packets written one by one with a single flush all did.
         int sent = 0;
         try {
             io.netty.channel.Channel channel = state.channel();
@@ -1534,36 +2380,225 @@ public final class RaytraceEngine {
     }
 
     private enum PacketKind {
-        CHUNK, BLOCK_UPDATE, SECTION_UPDATE, SPAWN, REMOVE, ENTITY, SOUND_ENTITY, SOUND, BLOCK_ENTITY, BLOCK_EVENT, EFFECT, BUNDLE, WAYPOINT, RESET, OTHER
+        CHUNK, BLOCK_UPDATE, SECTION_UPDATE, SPAWN, REMOVE, ENTITY, SOUND_ENTITY, SOUND, BLOCK_ENTITY, BLOCK_EVENT, EFFECT, EXPLOSION, BUNDLE, WAYPOINT, RESET, OTHER
+    }
+
+    // Every packet the plugin looks at, by its Mojang class name (nested classes by their own name).
+    private static final Map<String, PacketKind> PACKET_NAMES = packetNames();
+
+    private static Map<String, PacketKind> packetNames() {
+        Map<String, PacketKind> names = new HashMap<>();
+        kinds(names, PacketKind.CHUNK, "ClientboundLevelChunkWithLightPacket");
+        kinds(names, PacketKind.BLOCK_UPDATE, "ClientboundBlockUpdatePacket", "ClientboundAddTransientBlockPacket");
+        kinds(names, PacketKind.SECTION_UPDATE, "ClientboundSectionBlocksUpdatePacket");
+        // Before 1.20.2 players have their own spawn packet; 1.18 also has separate mob and painting packets.
+        kinds(names, PacketKind.SPAWN, "ClientboundAddEntityPacket", "ClientboundAddPlayerPacket", "ClientboundAddExperienceOrbPacket", "ClientboundAddMobPacket", "ClientboundAddPaintingPacket");
+        kinds(names, PacketKind.WAYPOINT, "ClientboundTrackedWaypointPacket");
+        // The client drops every entity it has when it receives one of these.
+        kinds(names, PacketKind.RESET, "ClientboundRespawnPacket", "ClientboundLoginPacket", "ClientboundStartConfigurationPacket");
+        kinds(names, PacketKind.REMOVE, "ClientboundRemoveEntitiesPacket");
+        // "Pos", "Rot" and "PosRot" are the nested ClientboundMoveEntityPacket subclasses.
+        kinds(names, PacketKind.ENTITY, "ClientboundMoveEntityPacket", "ClientboundTeleportEntityPacket", "ClientboundSetEntityMotionPacket", "ClientboundEntityEventPacket", "ClientboundSetEquipmentPacket", "ClientboundSetEntityDataPacket", "ClientboundAnimatePacket", "ClientboundMoveMinecartPacket", "ClientboundEntityPositionSyncPacket", "ClientboundRotateHeadPacket", "ClientboundUpdateAttributesPacket", "ClientboundUpdateMobEffectPacket", "ClientboundRemoveMobEffectPacket", "ClientboundHurtAnimationPacket", "ClientboundDamageEventPacket", "ClientboundSetPassengersPacket", "ClientboundTakeItemEntityPacket", "ClientboundProjectilePowerPacket", "ClientboundSwingAnimationPacket", "ClientboundDebugEntityValuePacket", "Pos", "Rot", "PosRot");
+        kinds(names, PacketKind.SOUND_ENTITY, "ClientboundSoundEntityPacket");
+        // Sounds by name had their own packet before 1.19.3.
+        kinds(names, PacketKind.SOUND, "ClientboundSoundPacket", "ClientboundCustomSoundPacket");
+        // Debug values (1.21.9+) are data about a block, like block-entity data.
+        kinds(names, PacketKind.BLOCK_ENTITY, "ClientboundBlockEntityDataPacket", "ClientboundDebugBlockValuePacket");
+        kinds(names, PacketKind.BLOCK_EVENT, "ClientboundBlockEventPacket", "ClientboundBlockDestructionPacket");
+        // Explosions are left out on purpose: they carry the player's knockback, so they always pass.
+        kinds(names, PacketKind.EFFECT, "ClientboundLevelEventPacket", "ClientboundLevelParticlesPacket");
+        kinds(names, PacketKind.EXPLOSION, "ClientboundExplodePacket");
+        kinds(names, PacketKind.BUNDLE, "ClientboundBundlePacket");
+        return Map.copyOf(names);
+    }
+
+    private static void kinds(Map<String, PacketKind> names, PacketKind kind, String... packets) {
+        for (String packet : packets) {
+            names.put(packet, kind);
+        }
     }
 
     // Classifies a packet class once; the per-packet work is then a single class-value lookup.
     private static final ClassValue<PacketKind> PACKET_KINDS = new ClassValue<>() {
         @Override
         protected PacketKind computeValue(Class<?> type) {
-            String name = type.getSimpleName();
-            return switch (name) {
-                case "ClientboundLevelChunkWithLightPacket" -> PacketKind.CHUNK;
-                case "ClientboundBlockUpdatePacket", "ClientboundAddTransientBlockPacket" -> PacketKind.BLOCK_UPDATE;
-                case "ClientboundSectionBlocksUpdatePacket" -> PacketKind.SECTION_UPDATE;
-                case "ClientboundAddEntityPacket", "ClientboundAddLivingEntityPacket", "ClientboundAddPlayerPacket", "ClientboundAddExperienceOrbPacket" -> PacketKind.SPAWN;
-                case "ClientboundTrackedWaypointPacket" -> PacketKind.WAYPOINT;
-                // The client drops every entity it has when it receives one of these.
-                case "ClientboundRespawnPacket", "ClientboundLoginPacket", "ClientboundStartConfigurationPacket" -> PacketKind.RESET;
-                case "ClientboundRemoveEntitiesPacket" -> PacketKind.REMOVE;
-                // "Pos", "Rot" and "PosRot" are the nested ClientboundMoveEntityPacket subclasses.
-                case "ClientboundMoveEntityPacket", "ClientboundTeleportEntityPacket", "ClientboundSetEntityMotionPacket", "ClientboundEntityEventPacket", "ClientboundEntityMetadataPacket", "ClientboundSetEquipmentPacket", "ClientboundSetEntityDataPacket", "ClientboundAnimatePacket", "ClientboundMoveMinecartPacket", "ClientboundEntityPositionSyncPacket", "ClientboundRotateHeadPacket", "ClientboundUpdateAttributesPacket", "ClientboundUpdateMobEffectPacket", "ClientboundRemoveMobEffectPacket", "ClientboundHurtAnimationPacket", "ClientboundDamageEventPacket", "ClientboundSetPassengersPacket", "ClientboundTakeItemEntityPacket", "ClientboundProjectilePowerPacket", "Pos", "Rot", "PosRot" -> PacketKind.ENTITY;
-                case "ClientboundSoundEntityPacket" -> PacketKind.SOUND_ENTITY;
-                case "ClientboundSoundPacket" -> PacketKind.SOUND;
-                case "ClientboundBlockEntityDataPacket" -> PacketKind.BLOCK_ENTITY;
-                case "ClientboundBlockEventPacket", "ClientboundBlockDestructionPacket" -> PacketKind.BLOCK_EVENT;
-                // Explosions are left out on purpose: they carry the player's knockback, so they always pass.
-                case "ClientboundLevelEventPacket", "ClientboundLevelParticlesPacket", "ClientboundParticlesPacket" -> PacketKind.EFFECT;
-                case "ClientboundBundlePacket" -> PacketKind.BUNDLE;
-                default -> PacketKind.OTHER;
-            };
+            return PACKET_NAMES.getOrDefault(Mappings.simpleName(type), PacketKind.OTHER);
         }
     };
+
+    // For the startup self-check: every packet of this server the plugin reads, and what it cannot read in it.
+    public static List<String> packetReadProblems(List<String> checked) {
+        List<String> problems = new ArrayList<>();
+        for (Map.Entry<String, PacketKind> entry : PACKET_NAMES.entrySet()) {
+            Class<?> type = packetClass(entry.getKey());
+            if (type == null) {
+                // Not on this version.
+                continue;
+            }
+            checked.add(entry.getKey());
+            String problem = packetReadProblem(type, entry.getValue());
+            if (problem != null) {
+                problems.add(entry.getKey() + ": " + problem);
+            }
+        }
+        liveReadProblems(problems);
+        return problems;
+    }
+
+    // Reads real packets built here with the exact calls the masking uses: a member that resolves to the wrong field
+    // (an obfuscated name shared with another field) only shows up when a value is actually read.
+    private static void liveReadProblems(List<String> problems) {
+        // The important-sound list matches by name: the explosion sound must read as one on this version.
+        try {
+            String explosion = soundName(NativeProtocol.staticField("net.minecraft.sounds.SoundEvents", "GENERIC_EXPLODE"));
+            if (explosion == null || !explosion.toLowerCase(Locale.ROOT).contains("explode")) {
+                problems.add("sound names: the explosion sound reads as " + explosion);
+            }
+        } catch (Throwable throwable) {
+            problems.add("sound names: the explosion sound cannot be read (" + throwable + ")");
+        }
+        // The open-air fill asks a section whether it is all air: the top of the spawn column must say yes, its bottom no.
+        try {
+            World first = Bukkit.getWorlds().isEmpty() ? null : Bukkit.getWorlds().get(0);
+            Location spawn = first == null ? null : first.getSpawnLocation();
+            Object chunk = spawn == null ? null : NmsBlockReader.chunkAt(first, spawn.getBlockX() >> 4, spawn.getBlockZ() >> 4);
+            if (chunk != null) {
+                boolean top = NmsBlockReader.sectionHasOnlyAir(chunk, first.getMaxHeight() - 1);
+                boolean bottom = NmsBlockReader.sectionHasOnlyAir(chunk, first.getMinHeight());
+                if (!top || bottom) {
+                    problems.add("section air check: the sky reads " + (top ? "as air" : "as not air") + " and the bedrock " + (bottom ? "as air" : "as not air") + " (the open-air fill reads blocks instead)");
+                }
+            }
+        } catch (Throwable throwable) {
+            problems.add("section air check: " + throwable);
+        }
+        // A respawn packet names a dimension; each loaded world must be found again from its own.
+        for (World world : Bukkit.getWorlds()) {
+            Object dimension = NativeProtocol.invokeIfPresent(NmsBlockReader.levelOf(world), "dimension");
+            World found = dimension == null ? null : worldOfDimension(dimension);
+            if (found != world) {
+                problems.add("world switch: the dimension of " + world.getName() + " leads to " + (found == null ? "no world" : found.getName()));
+            }
+        }
+        try {
+            Class<?> blockPos = Mappings.forName("net.minecraft.core.BlockPos");
+            Object pos = blockPos.getConstructor(int.class, int.class, int.class).newInstance(11, -22, 33);
+            Class<?> blockState = Mappings.forName("net.minecraft.world.level.block.state.BlockState");
+            Object stone = Material.STONE.createBlockData().getClass().getMethod("getState").invoke(Material.STONE.createBlockData());
+            Object update = Mappings.forName("net.minecraft.network.protocol.game.ClientboundBlockUpdatePacket").getConstructor(blockPos, blockState).newInstance(pos, stone);
+            Object read = NativeProtocol.get(update, "pos");
+            int x = NativeProtocol.getInt(read, "x");
+            int y = NativeProtocol.getInt(read, "y");
+            int z = NativeProtocol.getInt(read, "z");
+            if (x != 11 || y != -22 || z != 33) {
+                problems.add("ClientboundBlockUpdatePacket: the block position reads as " + x + "," + y + "," + z + " instead of 11,-22,33");
+            }
+            int[] viaFields = packetBlockPos(update);
+            if (viaFields == null || viaFields[0] != 11 || viaFields[1] != -22 || viaFields[2] != 33) {
+                problems.add("block position reader: reads " + Arrays.toString(viaFields) + " instead of [11, -22, 33]");
+            }
+        } catch (Throwable throwable) {
+            problems.add("ClientboundBlockUpdatePacket: the block position cannot be read (" + throwable + ")");
+        }
+        try {
+            Object stone = Material.STONE.createBlockData().getClass().getMethod("getState").invoke(Material.STONE.createBlockData());
+            Object section = NativeProtocol.newSectionBlocksUpdate(1, -2, 3, new short[]{(short) ((5 << 8) | (6 << 4) | 7)}, new Object[]{stone}, 1);
+            if (section == null) {
+                problems.add("ClientboundSectionBlocksUpdatePacket: a test packet cannot be built");
+            } else {
+                Object sectionPos = NativeProtocol.get(section, "sectionPos");
+                int baseX = (int) NativeProtocol.invoke(sectionPos, "minBlockX");
+                int baseY = (int) NativeProtocol.invoke(sectionPos, "minBlockY");
+                int baseZ = (int) NativeProtocol.invoke(sectionPos, "minBlockZ");
+                short[] positions = (short[]) NativeProtocol.get(section, "positions");
+                Object[] states = (Object[]) NativeProtocol.get(section, "states");
+                if (baseX != 16 || baseY != -32 || baseZ != 48 || positions.length != 1 || states.length != 1 || states[0] != stone) {
+                    problems.add("ClientboundSectionBlocksUpdatePacket: reads section " + baseX + "," + baseY + "," + baseZ + " with " + positions.length + " entries instead of 16,-32,48 with 1");
+                }
+            }
+        } catch (Throwable throwable) {
+            problems.add("ClientboundSectionBlocksUpdatePacket: the section cannot be read (" + throwable + ")");
+        }
+        // Terrain changes of one scan go out as one bundle where the server has bundles: it must hold them in order.
+        if (NativeProtocol.bundlesSupported()) {
+            try {
+                Object stone = Material.STONE.createBlockData().getClass().getMethod("getState").invoke(Material.STONE.createBlockData());
+                Object first = NativeProtocol.newSectionBlocksUpdate(0, 0, 0, new short[]{1}, new Object[]{stone}, 1);
+                Object second = NativeProtocol.newSectionBlocksUpdate(1, 0, 0, new short[]{2}, new Object[]{stone}, 1);
+                Object bundle = NativeProtocol.newGameBundle(new ArrayList<>(List.of(first, second)));
+                List<Object> inside = bundle == null ? null : NativeProtocol.bundleSubPackets(bundle);
+                if (inside == null || inside.size() != 2 || inside.get(0) != first || inside.get(1) != second) {
+                    problems.add("ClientboundBundlePacket: a bundle of terrain changes cannot be built");
+                }
+            } catch (Throwable throwable) {
+                problems.add("ClientboundBundlePacket: a bundle of terrain changes cannot be built (" + throwable + ")");
+            }
+        }
+    }
+
+    private static Class<?> packetClass(String name) {
+        String[] candidates = switch (name) {
+            case "Pos", "Rot", "PosRot" -> new String[]{"net.minecraft.network.protocol.game.ClientboundMoveEntityPacket$" + name};
+            default -> new String[]{"net.minecraft.network.protocol.game." + name, "net.minecraft.network.protocol.common." + name};
+        };
+        for (String candidate : candidates) {
+            try {
+                return Mappings.forName(candidate, false, RaytraceEngine.class.getClassLoader());
+            } catch (ClassNotFoundException | LinkageError missing) {
+                // next package
+            }
+        }
+        return null;
+    }
+
+    // What the engine cannot read in a packet class of this kind, or null.
+    private static String packetReadProblem(Class<?> type, PacketKind kind) {
+        String simple = Mappings.simpleName(type);
+        return switch (kind) {
+            case ENTITY, SOUND_ENTITY -> simple.equals("ClientboundMoveEntityPacket") || NativeProtocol.hasIntField(type, ENTITY_ID_FIELDS) ? null : "no entity id";
+            case SPAWN -> spawnReadProblem(type, simple);
+            case SOUND -> !hasPosition(type) ? "no position" : NativeProtocol.hasMember(type, "getSound") || NativeProtocol.hasMember(type, "sound") || NativeProtocol.hasMember(type, "getName") ? null : "no sound name";
+            case EFFECT -> hasPosition(type) ? null : "no position";
+            case BLOCK_ENTITY, BLOCK_EVENT -> anyMember(type, BLOCK_POS_FIELDS) ? null : "no block position";
+            case BLOCK_UPDATE -> NativeProtocol.hasMember(type, "pos") && NativeProtocol.hasMember(type, "blockState") ? null : "no position or block state";
+            case BUNDLE -> NativeProtocol.hasMember(type, "subPackets") || NativeProtocol.hasMember(type, "packets") ? null : "no sub-packets";
+            // The world switch is taken from these packets; the configuration packet names no world.
+            case RESET -> simple.equals("ClientboundStartConfigurationPacket") || NativeProtocol.hasMember(type, "commonPlayerSpawnInfo") || NativeProtocol.hasMember(type, "getDimension") || NativeProtocol.hasMember(type, "dimension") ? null : "no dimension";
+            default -> null;
+        };
+    }
+
+    private static String spawnReadProblem(Class<?> type, String simple) {
+        if (!NativeProtocol.hasIntField(type, SPAWN_ID_FIELDS)) {
+            return "no entity id";
+        }
+        if (!simple.equals("ClientboundAddExperienceOrbPacket") && !anyMember(type, UUID_ACCESSORS)) {
+            return "no UUID";
+        }
+        if (!NativeProtocol.hasMember(type, "getX") && !NativeProtocol.hasMember(type, "getPos")) {
+            return "no position";
+        }
+        if (simple.equals("ClientboundAddMobPacket")) {
+            return entityTypeById(0) != null ? null : "the entity type registry cannot be read";
+        }
+        if (simple.equals("ClientboundAddEntityPacket")) {
+            return NativeProtocol.hasMember(type, "getType") && hasPosition(type) ? null : "no entity type or position";
+        }
+        return null;
+    }
+
+    private static boolean hasPosition(Class<?> type) {
+        return (anyMember(type, X_ACCESSORS) && anyMember(type, Y_ACCESSORS) && anyMember(type, Z_ACCESSORS)) || anyMember(type, ORIGIN_FIELDS);
+    }
+
+    private static boolean anyMember(Class<?> type, String[] names) {
+        for (String name : names) {
+            if (NativeProtocol.hasMember(type, name)) {
+                return true;
+            }
+        }
+        return false;
+    }
 
     // The names an entity id can have in the entity packets of the supported versions.
     private static final String[] ENTITY_ID_FIELDS = {"id", "entityId", "entity", "vehicle", "itemId"};
@@ -1592,7 +2627,8 @@ public final class RaytraceEngine {
                 return filterRemovePacket(state, packet);
             }
             case RESET -> {
-                state.forgetClientEntities();
+                // Everything after this packet belongs to the world it names; nothing earned in the old one may show there.
+                state.onClientReset(worldOfSpawnPacket(packet));
                 return packet;
             }
             case SPAWN -> {
@@ -1617,6 +2653,9 @@ public final class RaytraceEngine {
         }
         World world = state.world();
         if (world == null || state.bypassed()) {
+            if (kind == PacketKind.CHUNK && world != null) {
+                noteUnmaskedChunk(state, packet);
+            }
             return packet;
         }
         WorldSettings worldSettings = config.worldSettings(world);
@@ -1665,6 +2704,9 @@ public final class RaytraceEngine {
             case EFFECT -> {
                 return hideEffectPacket(state, world, packet) ? null : packet;
             }
+            case EXPLOSION -> {
+                return filterExplosion(state, world, worldSettings, packet);
+            }
             case WAYPOINT -> {
                 return rewriteWaypoint(state, packet);
             }
@@ -1672,6 +2714,50 @@ public final class RaytraceEngine {
                 return packet;
             }
         }
+    }
+
+    private static void noteUnmaskedChunk(PlayerState state, Object packet) {
+        try {
+            state.noteUnmaskedChunk(NativeProtocol.getInt(packet, "x"), NativeProtocol.getInt(packet, "z"));
+        } catch (RuntimeException ignored) {
+        }
+    }
+
+    private Object filterExplosion(PlayerState state, World world, WorldSettings worldSettings, Object packet) {
+        if (!worldSettings.terrainMaskingEnabled()) {
+            return packet;
+        }
+        Object value = NativeProtocol.readFirstField(packet, TO_BLOW_FIELDS);
+        if (!(value instanceof List<?> blocks) || blocks.isEmpty()) {
+            return packet;
+        }
+        List<Object> kept = null;
+        try {
+            int minY = world.getMinHeight();
+            int maskCeiling = worldSettings.maskCeilingY();
+            int gridSize = config.blockGrid().size();
+            for (int i = 0, size = blocks.size(); i < size; i++) {
+                Object position = blocks.get(i);
+                int x = NativeProtocol.getInt(position, "x");
+                int y = NativeProtocol.getInt(position, "y");
+                int z = NativeProtocol.getInt(position, "z");
+                boolean hidden = y >= minY && y < maskCeiling && !state.isBlockVisible(x, y, z, gridSize) && y < fakeTop(world, x, z, liveCeilings(world, worldSettings, x, z));
+                if (hidden) {
+                    if (kept == null) {
+                        kept = new ArrayList<>(blocks.subList(0, i));
+                    }
+                } else if (kept != null) {
+                    kept.add(position);
+                }
+            }
+        } catch (RuntimeException exception) {
+            return packet;
+        }
+        if (kept == null) {
+            return packet;
+        }
+        Object copy = NativeProtocol.withField(packet, "toBlow", kept);
+        return copy == null ? packet : copy;
     }
 
     // Locator bar (1.21.6+): an entity the client does not have gets only a direction, never its exact position.
@@ -1755,13 +2841,13 @@ public final class RaytraceEngine {
         try {
             if ("VEC3I".equals(type)) {
                 Object vector = NativeProtocol.get(waypoint, "vector");
-                Number x = NativeProtocol.readNumber(vector, "getX", "x");
-                Number z = NativeProtocol.readNumber(vector, "getZ", "z");
+                Number x = NativeProtocol.readNumber(vector, X_ACCESSORS);
+                Number z = NativeProtocol.readNumber(vector, Z_ACCESSORS);
                 return x == null || z == null ? null : new double[]{x.intValue() + 0.5, z.intValue() + 0.5};
             }
             Object chunk = NativeProtocol.get(waypoint, "chunkPos");
-            Number x = NativeProtocol.readNumber(chunk, "x", "getX");
-            Number z = NativeProtocol.readNumber(chunk, "z", "getZ");
+            Number x = NativeProtocol.readNumber(chunk, CHUNK_X_ACCESSORS);
+            Number z = NativeProtocol.readNumber(chunk, CHUNK_Z_ACCESSORS);
             return x == null || z == null ? null : new double[]{x.intValue() * 16 + 8.0, z.intValue() * 16 + 8.0};
         } catch (RuntimeException exception) {
             return null;
@@ -1865,13 +2951,93 @@ public final class RaytraceEngine {
 
     // Older servers (before 1.21.5) spawn experience orbs with a packet of their own that has no entity type in it.
     private static final SpawnType LEGACY_ORB = new SpawnType(EntityKind.ITEM, 0.5, 0.5);
+    // Spawn packets that say what they are by their class (players before 1.20.2, mobs and paintings on 1.18).
+    private static final SpawnType LEGACY_PLAYER = new SpawnType(EntityKind.PLAYER, 0.6, 1.8);
+    private static final SpawnType LEGACY_MOB = new SpawnType(EntityKind.MOB, 0.6, 1.8);
+    private static final SpawnType LEGACY_PAINTING = new SpawnType(EntityKind.DECOR, 1.0, 1.0);
+
+    // Marks a spawn packet class that carries a real entity type.
+    private static final SpawnType BY_TYPE = new SpawnType(EntityKind.OTHER, 0, 0);
+    // The fixed answer for legacy spawn packet classes, classified once per class.
+    private static final ClassValue<SpawnType> FIXED_SPAWN_TYPES = new ClassValue<>() {
+        @Override
+        protected SpawnType computeValue(Class<?> type) {
+            return switch (Mappings.simpleName(type)) {
+                case "ClientboundAddPlayerPacket" -> LEGACY_PLAYER;
+                case "ClientboundAddMobPacket" -> LEGACY_MOB;
+                case "ClientboundAddPaintingPacket" -> LEGACY_PAINTING;
+                case "ClientboundAddExperienceOrbPacket" -> LEGACY_ORB;
+                default -> BY_TYPE;
+            };
+        }
+    };
 
     private SpawnType spawnTypeOf(Object packet) {
+        SpawnType fixed = FIXED_SPAWN_TYPES.get(packet.getClass());
+        if (fixed == LEGACY_MOB) {
+            // The 1.18 mob packet carries the type as a registry id: resolve it for the real size.
+            return legacyMobSpawnType(packet);
+        }
+        if (fixed != BY_TYPE) {
+            return fixed;
+        }
         Object type;
         try {
             type = NativeProtocol.invoke(packet, "getType");
         } catch (RuntimeException exception) {
-            return "ClientboundAddExperienceOrbPacket".equals(packet.getClass().getSimpleName()) ? LEGACY_ORB : null;
+            return null;
+        }
+        return spawnTypeOfType(type);
+    }
+
+    // Resolved 1.18 mob types by registry id; races only redo the same lookup.
+    private final SpawnType[] legacyMobTypes = new SpawnType[1024];
+
+    private SpawnType legacyMobSpawnType(Object packet) {
+        Object raw;
+        try {
+            raw = NativeProtocol.invoke(packet, "getType");
+        } catch (RuntimeException exception) {
+            return LEGACY_MOB;
+        }
+        if (!(raw instanceof Integer id) || id < 0 || id >= legacyMobTypes.length) {
+            return LEGACY_MOB;
+        }
+        SpawnType cached = legacyMobTypes[id];
+        if (cached != null) {
+            return cached;
+        }
+        SpawnType resolved = spawnTypeOfType(entityTypeById(id));
+        // Only living things come through this packet, so an unrecognised type is still a mob.
+        resolved = resolved == null ? LEGACY_MOB : resolved.kind() == EntityKind.OTHER ? new SpawnType(EntityKind.MOB, resolved.width(), resolved.height()) : resolved;
+        legacyMobTypes[id] = resolved;
+        return resolved;
+    }
+
+    private static volatile Object entityTypeRegistry;
+    private static volatile java.lang.reflect.Method entityTypeById;
+
+    // The EntityType with this registry id (1.18), or null.
+    private static Object entityTypeById(int id) {
+        try {
+            java.lang.reflect.Method byId = entityTypeById;
+            Object registry = entityTypeRegistry;
+            if (byId == null || registry == null) {
+                registry = Mappings.field(Mappings.forName("net.minecraft.core.Registry"), "ENTITY_TYPE").get(null);
+                byId = Mappings.method(registry.getClass(), "byId", int.class);
+                byId.setAccessible(true);
+                entityTypeRegistry = registry;
+                entityTypeById = byId;
+            }
+            return byId.invoke(registry, id);
+        } catch (Throwable throwable) {
+            return null;
+        }
+    }
+
+    private SpawnType spawnTypeOfType(Object type) {
+        if (type == null) {
+            return null;
         }
         SpawnType cached = spawnTypes.get(type);
         if (cached != null) {
@@ -1946,6 +3112,23 @@ public final class RaytraceEngine {
         return BUKKIT_KINDS.get(entityClass);
     }
 
+    // Bukkit entity types newer than 1.18, looked up by name; null where the server has none.
+    private static final Class<?> DISPLAY = optionalClass("org.bukkit.entity.Display");
+    private static final Class<?> INTERACTION = optionalClass("org.bukkit.entity.Interaction");
+    private static final Class<?> OMINOUS_SPAWNER = optionalClass("org.bukkit.entity.OminousItemSpawner");
+
+    private static Class<?> optionalClass(String name) {
+        try {
+            return Class.forName(name, false, RaytraceEngine.class.getClassLoader());
+        } catch (ClassNotFoundException | LinkageError exception) {
+            return null;
+        }
+    }
+
+    private static boolean is(Class<?> optional, Class<?> type) {
+        return optional != null && optional.isAssignableFrom(type);
+    }
+
     // The hiding category of a Bukkit entity class; matches EntityKinds for server classes.
     private static final ClassValue<EntityKind> BUKKIT_KINDS = new ClassValue<>() {
         @Override
@@ -1953,8 +3136,11 @@ public final class RaytraceEngine {
             if (Player.class.isAssignableFrom(type)) {
                 return EntityKind.PLAYER;
             }
-            if (Display.class.isAssignableFrom(type) || Hanging.class.isAssignableFrom(type) || org.bukkit.entity.ArmorStand.class.isAssignableFrom(type)) {
+            if (is(DISPLAY, type) || Hanging.class.isAssignableFrom(type) || org.bukkit.entity.ArmorStand.class.isAssignableFrom(type)) {
                 return EntityKind.DECOR;
+            }
+            if (LivingEntity.class.isAssignableFrom(type)) {
+                return EntityKind.MOB;
             }
             if (Vehicle.class.isAssignableFrom(type)) {
                 return EntityKind.VEHICLE;
@@ -1965,11 +3151,8 @@ public final class RaytraceEngine {
             if (org.bukkit.entity.Projectile.class.isAssignableFrom(type)) {
                 return EntityKind.PROJECTILE;
             }
-            if (org.bukkit.entity.FallingBlock.class.isAssignableFrom(type) || org.bukkit.entity.TNTPrimed.class.isAssignableFrom(type) || org.bukkit.entity.EnderCrystal.class.isAssignableFrom(type) || org.bukkit.entity.EnderSignal.class.isAssignableFrom(type) || org.bukkit.entity.EvokerFangs.class.isAssignableFrom(type) || org.bukkit.entity.AreaEffectCloud.class.isAssignableFrom(type) || org.bukkit.entity.Interaction.class.isAssignableFrom(type) || org.bukkit.entity.OminousItemSpawner.class.isAssignableFrom(type)) {
+            if (org.bukkit.entity.FallingBlock.class.isAssignableFrom(type) || org.bukkit.entity.TNTPrimed.class.isAssignableFrom(type) || org.bukkit.entity.EnderCrystal.class.isAssignableFrom(type) || org.bukkit.entity.EnderSignal.class.isAssignableFrom(type) || org.bukkit.entity.EvokerFangs.class.isAssignableFrom(type) || org.bukkit.entity.AreaEffectCloud.class.isAssignableFrom(type) || is(INTERACTION, type) || is(OMINOUS_SPAWNER, type)) {
                 return EntityKind.MISC;
-            }
-            if (LivingEntity.class.isAssignableFrom(type)) {
-                return EntityKind.MOB;
             }
             return EntityKind.OTHER;
         }
@@ -2040,19 +3223,23 @@ public final class RaytraceEngine {
         double z;
         UUID uuid;
         try {
-            x = ((Number) NativeProtocol.invoke(packet, "getX")).doubleValue();
-            y = ((Number) NativeProtocol.invoke(packet, "getY")).doubleValue();
-            z = ((Number) NativeProtocol.invoke(packet, "getZ")).doubleValue();
+            if (NativeProtocol.hasMember(packet.getClass(), "getX")) {
+                x = ((Number) NativeProtocol.invoke(packet, "getX")).doubleValue();
+                y = ((Number) NativeProtocol.invoke(packet, "getY")).doubleValue();
+                z = ((Number) NativeProtocol.invoke(packet, "getZ")).doubleValue();
+            } else {
+                // The 1.18 painting packet has only the block it hangs on.
+                Object pos = NativeProtocol.invoke(packet, "getPos");
+                x = NativeProtocol.readNumber(pos, X_ACCESSORS).doubleValue() + 0.5;
+                y = NativeProtocol.readNumber(pos, Y_ACCESSORS).doubleValue() + 0.5;
+                z = NativeProtocol.readNumber(pos, Z_ACCESSORS).doubleValue() + 0.5;
+            }
         } catch (RuntimeException exception) {
             // Unknown packet shape: leave it to the periodic scan rather than risk hiding a spawn the plugin cannot reason about.
             return false;
         }
-        try {
-            uuid = (UUID) NativeProtocol.invoke(packet, "getUUID");
-        } catch (RuntimeException exception) {
-            // The legacy experience-orb packet carries no UUID; the periodic scan finds the orb by its id, and the kept spawn packet brings it back.
-            uuid = null;
-        }
+        // The legacy experience-orb packet carries no UUID; the periodic scan finds the orb by its id, and the kept spawn packet brings it back.
+        uuid = spawnUuid(packet);
 
         // An underground spawn is withheld at any distance; the periodic scan reveals it once it is visible.
         if (isEntityInHiddenTerrain(state, world, worldSettings, x, y, z)) {
@@ -2092,14 +3279,57 @@ public final class RaytraceEngine {
         return false;
     }
 
+    private static final String[] UUID_ACCESSORS = {"getUUID", "getPlayerId"};
+
+    // The UUID of a spawn packet (getPlayerId on the pre-1.20.2 player packet), or null.
+    private static UUID spawnUuid(Object packet) {
+        for (String accessor : UUID_ACCESSORS) {
+            if (NativeProtocol.invokeIfPresent(packet, accessor) instanceof UUID uuid) {
+                return uuid;
+            }
+        }
+        return null;
+    }
+
+    // The world a login or respawn packet sends the client into, or null if it names none or cannot be read.
+    static World worldOfSpawnPacket(Object packet) {
+        Object dimension = NativeProtocol.spawnDimension(packet);
+        return dimension == null ? null : worldOfDimension(dimension);
+    }
+
+    // The loaded world whose server level has this dimension key. Rare (logins, respawns), so the worlds are simply walked.
+    static World worldOfDimension(Object dimension) {
+        try {
+            for (World candidate : Bukkit.getWorlds()) {
+                Object level = NmsBlockReader.levelOf(candidate);
+                if (level != null && dimension.equals(NativeProtocol.invokeIfPresent(level, "dimension"))) {
+                    return candidate;
+                }
+            }
+        } catch (RuntimeException exception) {
+            // The world list changed while it was walked: treated as unknown.
+        }
+        return null;
+    }
+
     // Records an entity spawn that is going out to the client.
-    private static void noteClientSpawn(PlayerState state, Object packet) {
+    private void noteClientSpawn(PlayerState state, Object packet) {
         int entityId = NativeProtocol.readEntityId(packet, SPAWN_ID_FIELDS);
         if (entityId == NativeProtocol.NO_ENTITY_ID) {
             return;
         }
+        // A projectile's spawn data is its owner's id: the viewer's own ones are remembered, so the scan never asks the entity.
+        // The data is checked first: it rarely names the viewer, so the type is looked up only then.
+        int viewerId = state.viewerId();
+        if (viewerId != -1 && spawnData(packet) == viewerId) {
+            SpawnType type = spawnTypeOf(packet);
+            if (type != null && type.kind() == EntityKind.PROJECTILE) {
+                state.markOwnProjectile(entityId);
+            }
+        }
         try {
-            if (NativeProtocol.invoke(packet, "getUUID") instanceof UUID uuid) {
+            UUID uuid = spawnUuid(packet);
+            if (uuid != null) {
                 state.noteClientSpawn(entityId, uuid);
             }
         } catch (RuntimeException exception) {
@@ -2109,12 +3339,9 @@ public final class RaytraceEngine {
 
     // The int "data" of a spawn packet (the owner id for projectiles), or Integer.MIN_VALUE.
     private static int spawnData(Object packet) {
-        try {
-            Object value = NativeProtocol.invoke(packet, "getData");
-            return value instanceof Number number ? number.intValue() : Integer.MIN_VALUE;
-        } catch (RuntimeException exception) {
-            return Integer.MIN_VALUE;
-        }
+        // The legacy spawn packets have no data: a cached miss, not an exception per spawn.
+        Object value = NativeProtocol.invokeIfPresent(packet, "getData");
+        return value instanceof Number number ? number.intValue() : Integer.MIN_VALUE;
     }
 
     // Whether an effect packet (particles, level events) must be swallowed.
@@ -2161,29 +3388,37 @@ public final class RaytraceEngine {
     // Reads the registry name of the sound carried by a sound packet.
     private static String soundId(Object packet) {
         try {
-            Object holder;
-            try {
-                holder = NativeProtocol.invoke(packet, "getSound");
-            } catch (Throwable ignored) {
-                holder = NativeProtocol.get(packet, "sound");
+            Object holder = NativeProtocol.invokeIfPresent(packet, "getSound");
+            if (holder == null) {
+                holder = NativeProtocol.readFirstField(packet, SOUND_FIELDS);
             }
             if (holder == null) {
-                return null;
+                // The pre-1.19.3 custom sound packet names its sound directly.
+                Object name = NativeProtocol.invokeIfPresent(packet, "getName");
+                return name == null ? null : name.toString();
             }
-            try {
-                Object name = NativeProtocol.invoke(holder, "getRegisteredName");
-                if (name instanceof String value) {
-                    return value;
-                }
-            } catch (Throwable ignored) {
-                // Direct holders have no registry key; fall through to the event location.
-            }
-            Object event = NativeProtocol.invoke(holder, "value");
-            Object location = NativeProtocol.invoke(event, "location");
-            return location == null ? null : location.toString();
+            return soundName(holder);
         } catch (Throwable throwable) {
             return null;
         }
+    }
+
+    // The registry name of a sound holder (1.19.3+) or sound event (before), or null.
+    static String soundName(Object holder) {
+        // Direct holders have no registry key; they fall through to the event location.
+        if (NativeProtocol.invokeIfPresent(holder, "getRegisteredName") instanceof String value) {
+            return value;
+        }
+        // A Holder before the event itself; before 1.19.3 the packet carries the SoundEvent directly.
+        Object event = NativeProtocol.invokeIfPresent(holder, "value");
+        Object location = soundLocation(event != null ? event : holder);
+        return location == null ? null : location.toString();
+    }
+
+    // location() since 1.21.2, getLocation() before.
+    private static Object soundLocation(Object event) {
+        Object location = NativeProtocol.invokeIfPresent(event, "location");
+        return location != null ? location : NativeProtocol.invokeIfPresent(event, "getLocation");
     }
 
     // Block-entity data (chests, signs, ...) follows the hidden state of its block.
@@ -2206,16 +3441,27 @@ public final class RaytraceEngine {
         return hideEffectPacket(state, world, packet);
     }
 
-    // The block position a packet carries in a pos/position field, or null.
+    // Name lists for the varargs readers, shared so no call allocates a new array.
+    private static final String[] BLOCK_POS_FIELDS = {"pos", "position", "blockPos"};
+    private static final String[] ORIGIN_FIELDS = {"center", "pos", "position"};
+    private static final String[] SOUND_FIELDS = {"sound"};
+    private static final String[] X_ACCESSORS = {"getX", "x"};
+    private static final String[] Y_ACCESSORS = {"getY", "y"};
+    private static final String[] Z_ACCESSORS = {"getZ", "z"};
+    // Chunk positions are read field first.
+    private static final String[] CHUNK_X_ACCESSORS = {"x", "getX"};
+    private static final String[] CHUNK_Z_ACCESSORS = {"z", "getZ"};
+
+    // The block position a packet carries in a pos/position/blockPos field, or null.
     private static int[] packetBlockPos(Object packet) {
         try {
-            Object position = NativeProtocol.readFirstField(packet, "pos", "position");
+            Object position = NativeProtocol.readFirstField(packet, BLOCK_POS_FIELDS);
             if (position == null) {
                 return null;
             }
-            Number x = NativeProtocol.readNumber(position, "getX", "x");
-            Number y = NativeProtocol.readNumber(position, "getY", "y");
-            Number z = NativeProtocol.readNumber(position, "getZ", "z");
+            Number x = NativeProtocol.readNumber(position, X_ACCESSORS);
+            Number y = NativeProtocol.readNumber(position, Y_ACCESSORS);
+            Number z = NativeProtocol.readNumber(position, Z_ACCESSORS);
             if (x == null || y == null || z == null) {
                 return null;
             }
@@ -2228,17 +3474,17 @@ public final class RaytraceEngine {
     // The point a positional packet is about (sounds, particles, level events), or null.
     private static double[] packetPosition(Object packet) {
         try {
-            Number x = NativeProtocol.readNumber(packet, "getX", "x");
-            Number y = NativeProtocol.readNumber(packet, "getY", "y");
-            Number z = NativeProtocol.readNumber(packet, "getZ", "z");
+            Number x = NativeProtocol.readNumber(packet, X_ACCESSORS);
+            Number y = NativeProtocol.readNumber(packet, Y_ACCESSORS);
+            Number z = NativeProtocol.readNumber(packet, Z_ACCESSORS);
             if (x == null || y == null || z == null) {
-                Object position = NativeProtocol.readFirstField(packet, "center", "pos", "position");
+                Object position = NativeProtocol.readFirstField(packet, ORIGIN_FIELDS);
                 if (position == null) {
                     return null;
                 }
-                x = NativeProtocol.readNumber(position, "getX", "x");
-                y = NativeProtocol.readNumber(position, "getY", "y");
-                z = NativeProtocol.readNumber(position, "getZ", "z");
+                x = NativeProtocol.readNumber(position, X_ACCESSORS);
+                y = NativeProtocol.readNumber(position, Y_ACCESSORS);
+                z = NativeProtocol.readNumber(position, Z_ACCESSORS);
             }
             if (x == null || y == null || z == null) {
                 return null;
@@ -2263,22 +3509,30 @@ public final class RaytraceEngine {
         int chunkZ;
         Object chunkData;
         try {
-            chunkX = (int) NativeProtocol.get(packet, "x");
-            chunkZ = (int) NativeProtocol.get(packet, "z");
+            chunkX = NativeProtocol.getInt(packet, "x");
+            chunkZ = NativeProtocol.getInt(packet, "z");
             chunkData = NativeProtocol.get(packet, "chunkData");
         } catch (Throwable throwable) {
             return null;
         }
-        SurfaceHeights.ChunkCeilings ceilings = ceilingsForChunk(world, worldSettings, chunkX, chunkZ, chunkData);
-        if (ceilings == null) {
-            return null;
+        Object masked = null;
+        try {
+            SurfaceHeights.ChunkCeilings ceilings = ceilingsForChunk(world, worldSettings, chunkX, chunkZ, chunkData);
+            Object factory = NativeProtocol.palettedContainerFactoryRequired() ? palettedContainerFactory() : null;
+            if (ceilings != null && (factory != null || !NativeProtocol.palettedContainerFactoryRequired())) {
+                NativeProtocol.BlockVisibility visible = state.hasVisibleCellsInChunk(chunkX, chunkZ) ? visibilityFor(state) : null;
+                masked = NativeProtocol.maskChunkData(packet, factory, sectionCount, minY, ceilings.values(), ceilings.oreValues(), y -> fakeBlockStateFor(worldSettings, y), chunkX, chunkZ, visible, NmsBlockReader::isSensitiveBlockState);
+                if (masked != null) {
+                    noteSentTops(world.getUID(), chunkX, chunkZ, ceilings.values(), ceilings.oreValues());
+                }
+            }
+        } catch (RuntimeException exception) {
+            masked = null;
         }
-        Object factory = NativeProtocol.palettedContainerFactoryRequired() ? palettedContainerFactory() : null;
-        if (NativeProtocol.palettedContainerFactoryRequired() && factory == null) {
-            return null;
+        if (masked == null) {
+            state.knowColumn(chunkX, chunkZ, config.blockGrid().size());
         }
-        NativeProtocol.BlockVisibility visible = state.hasVisibleCellsInChunk(chunkX, chunkZ) ? visibilityFor(state) : null;
-        return NativeProtocol.maskChunkData(packet, factory, sectionCount, minY, ceilings.values(), ceilings.oreValues(), y -> fakeBlockStateFor(worldSettings, y), chunkX, chunkZ, visible, NmsBlockReader::isSensitiveBlockState);
+        return masked;
     }
 
     // Remembers the last earned cell for the column-ordered chunk mask.
@@ -2307,7 +3561,7 @@ public final class RaytraceEngine {
                 int cellY = Math.floorDiv(y, gridSize);
                 if (cellY != lastCellY) {
                     lastCellY = cellY;
-                    lastVisible = state.isCellVisible(new CellPos(lastCellX, cellY, lastCellZ, gridSize));
+                    lastVisible = state.isCellVisible(lastCellX, cellY, lastCellZ, gridSize);
                 }
                 return lastVisible;
             }
@@ -2318,7 +3572,7 @@ public final class RaytraceEngine {
                 for (int cellX = Math.floorDiv(minX, gridSize); cellX <= Math.floorDiv(maxX, gridSize); cellX++) {
                     for (int cellZ = Math.floorDiv(minZ, gridSize); cellZ <= Math.floorDiv(maxZ, gridSize); cellZ++) {
                         for (int cellY = Math.floorDiv(minY, gridSize); cellY <= Math.floorDiv(maxY, gridSize); cellY++) {
-                            if (state.isCellVisible(new CellPos(cellX, cellY, cellZ, gridSize))) {
+                            if (state.isCellVisible(cellX, cellY, cellZ, gridSize)) {
                                 return true;
                             }
                         }
@@ -2398,10 +3652,12 @@ public final class RaytraceEngine {
     }
 
     void storePointEntry(UUID worldId, int chunkX, int chunkZ, CeilingEntry entry) {
-        ConcurrentHashMap<Long, CeilingEntry> perWorld = pointCeilings.computeIfAbsent(worldId, ignored -> new ConcurrentHashMap<>());
+        com.heonezen.raytrace.util.ConcurrentLongMap<CeilingEntry> perWorld = pointCeilings.computeIfAbsent(worldId, ignored -> new com.heonezen.raytrace.util.ConcurrentLongMap<>());
         if (perWorld.size() > MAX_CEILING_ENTRIES_PER_WORLD) {
             long now = System.nanoTime();
-            perWorld.values().removeIf(old -> old.boundUntil() <= now);
+            // Entries past their few seconds are recomputed when asked anyway; dropping them (not only the minutes-old ones)
+            // brings a crowded world well below the limit, so a busy server does not clear and recompute everything again and again.
+            perWorld.removeIf(old -> old.expiresAt() <= now);
             if (perWorld.size() > MAX_CEILING_ENTRIES_PER_WORLD) {
                 perWorld.clear();
             }
@@ -2411,7 +3667,7 @@ public final class RaytraceEngine {
 
     // The highest masked Y in a chunk if it is known (even from a while ago), otherwise MAX_VALUE.
     private int peekMaxHard(UUID worldId, int chunkX, int chunkZ) {
-        ConcurrentHashMap<Long, CeilingEntry> perWorld = pointCeilings.get(worldId);
+        com.heonezen.raytrace.util.ConcurrentLongMap<CeilingEntry> perWorld = pointCeilings.get(worldId);
         if (perWorld == null) {
             return Integer.MAX_VALUE;
         }
@@ -2425,7 +3681,7 @@ public final class RaytraceEngine {
             return null;
         }
         UUID worldId = world.getUID();
-        ConcurrentHashMap<Long, CeilingEntry> perWorld = pointCeilings.get(worldId);
+        com.heonezen.raytrace.util.ConcurrentLongMap<CeilingEntry> perWorld = pointCeilings.get(worldId);
         long now = System.nanoTime();
         if (perWorld != null) {
             CeilingEntry cached = perWorld.get(chunkKey(chunkX, chunkZ));
@@ -2475,10 +3731,116 @@ public final class RaytraceEngine {
         if (y < world.getMinHeight() || y >= worldSettings.maskCeilingY()) {
             return false;
         }
-        if (state.isCellVisible(CellPos.of(x, y, z, config.blockGrid().size()))) {
+        if (state.isBlockVisible(x, y, z, config.blockGrid().size())) {
             return false;
         }
-        return y < hardCeiling(world, worldSettings, x, z);
+        return y < liveHardCeiling(world, worldSettings, x, z);
+    }
+
+    // A valuable block (ore, chest, spawner ...) placed into a cell the viewer earned earlier, where the viewer cannot see it now:
+    // shut in on all six sides, or behind another solid block on the line from the eye. An earned cell shows every change in it, so
+    // without this, ore hidden in a cave the viewer once looked into - filled in since - would show through the stone. The cell is
+    // taken back, so the rays reveal it again once it is really in view. Safe on the Netty thread (raw chunk reads only).
+    private boolean isHiddenValuable(PlayerState state, World world, WorldSettings worldSettings, int x, int y, int z, Object newState) {
+        if (newState == null || !NmsBlockReader.available() || !NmsBlockReader.isSensitiveBlockState(newState) || !state.hasEye()) {
+            return false;
+        }
+        double nearX = x + 0.5 - state.eyeX();
+        double nearY = y + 0.5 - state.eyeY();
+        double nearZ = z + 0.5 - state.eyeZ();
+        if (nearX * nearX + nearY * nearY + nearZ * nearZ <= NEAR_VALUABLE_DISTANCE_SQ) {
+            return false;
+        }
+        if (y < world.getMinHeight() || y >= worldSettings.maskCeilingY() || y >= liveHardCeiling(world, worldSettings, x, z)) {
+            return false;
+        }
+        boolean hidden = isEnclosed(world, x, y, z);
+        if (!hidden) {
+            // The block itself counts once on the line; anything more is a wall in between.
+            hidden = BlockRay.countOccludingAuto(world, state.eyeX(), state.eyeY(), state.eyeZ(), x + 0.5, y + 0.5, z + 0.5, 2, null, 0, 0, true) >= 2;
+        }
+        if (hidden) {
+            int size = config.blockGrid().size();
+            state.forgetCell(Math.floorDiv(x, size), Math.floorDiv(y, size), Math.floorDiv(z, size), size);
+        }
+        return hidden;
+    }
+
+    // Whether all six neighbours of a block are solid (an unloaded neighbour counts as solid: nobody looks through it).
+    private static boolean isEnclosed(World world, int x, int y, int z) {
+        Object source = NmsBlockReader.chunkSource(world);
+        for (int[] offset : FACE_NEIGHBOURS) {
+            int nx = x + offset[0];
+            int ny = y + offset[1];
+            int nz = z + offset[2];
+            if (ny < world.getMinHeight() || ny >= world.getMaxHeight()) {
+                return false;
+            }
+            Object chunk = NmsBlockReader.chunkAt(source, nx >> 4, nz >> 4);
+            if (chunk != null && !NmsBlockReader.isOccluding(chunk, nx & 15, ny, nz & 15)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // Per Netty thread: the column cutoffs of the section packet being masked.
+    private static final ThreadLocal<long[]> SECTION_CEILINGS = ThreadLocal.withInitial(() -> new long[256]);
+
+    private long liveCeilings(World world, WorldSettings worldSettings, int x, int z) {
+        long live = SurfaceHeights.columnCeilings(world, worldSettings, x, z);
+        com.heonezen.raytrace.util.ConcurrentLongMap<CeilingEntry> perWorld = pointCeilings.get(world.getUID());
+        CeilingEntry cached = perWorld == null ? null : perWorld.get(chunkKey(x >> 4, z >> 4));
+        if (cached != null && cached.oreCeilings()[((x & 15) << 4) | (z & 15)] != SurfaceHeights.hardOf(live)) {
+            invalidateCeilings(world.getUID(), x >> 4, z >> 4);
+        }
+        return live;
+    }
+
+    int fakeTop(World world, int x, int z, long ceilings) {
+        int fakeTop = Math.min(SurfaceHeights.soilOf(ceilings), SurfaceHeights.hardOf(ceilings));
+        SentTops tops = sentTops(world.getUID(), x >> 4, z >> 4);
+        return tops == null ? fakeTop : Math.min(fakeTop, tops.lowSoil[((x & 15) << 4) | (z & 15)]);
+    }
+
+    boolean masksUnearnedChange(PlayerState state, World world, int x, int y, int z, Object newState, long ceilings, boolean noteNear) {
+        if (y >= SurfaceHeights.hardOf(ceilings)) {
+            return false;
+        }
+        if (y >= fakeTop(world, x, z, ceilings) && !NmsBlockReader.isSensitiveBlockState(newState)) {
+            return false;
+        }
+        if (noteNear && state.hasEye()) {
+            double dx = x + 0.5 - state.eyeX();
+            double dy = y + 0.5 - state.eyeY();
+            double dz = z + 0.5 - state.eyeZ();
+            if (dx * dx + dy * dy + dz * dz <= RECHECK_DISTANCE_SQ) {
+                state.noteHiddenChange(x, y, z);
+            }
+        }
+        return true;
+    }
+
+    // The hard cutoff of a column from its live height map. A block change is judged against the ground as it is now, never a
+    // cached height: a pit dug out or filled in a moment ago would otherwise be masked by the old surface, and the reveal, which
+    // uses the new one, would never send those blocks back. A cached entry that disagrees is dropped, so the scans follow too.
+    private int liveHardCeiling(World world, WorldSettings worldSettings, int x, int z) {
+        int live = SurfaceHeights.hardCeiling(world, worldSettings, x, z);
+        com.heonezen.raytrace.util.ConcurrentLongMap<CeilingEntry> perWorld = pointCeilings.get(world.getUID());
+        CeilingEntry cached = perWorld == null ? null : perWorld.get(chunkKey(x >> 4, z >> 4));
+        if (cached != null && cached.oreCeilings()[((x & 15) << 4) | (z & 15)] != live) {
+            invalidateCeilings(world.getUID(), x >> 4, z >> 4);
+        }
+        return live;
+    }
+
+    // Drops a chunk's cached ceilings, so the next decision about it reads the terrain again.
+    private void invalidateCeilings(UUID worldId, int chunkX, int chunkZ) {
+        ceilingCache.remove(new CeilingKey(worldId, chunkX, chunkZ));
+        com.heonezen.raytrace.util.ConcurrentLongMap<CeilingEntry> perWorld = pointCeilings.get(worldId);
+        if (perWorld != null) {
+            perWorld.remove(chunkKey(chunkX, chunkZ));
+        }
     }
 
     // Returns (and caches) the server's own chunk container factory.
@@ -2492,10 +3854,10 @@ public final class RaytraceEngine {
             if (server == null) {
                 return null;
             }
-            Class<?> registryAccessClass = Class.forName("net.minecraft.core.RegistryAccess");
+            Class<?> registryAccessClass = Mappings.forName("net.minecraft.core.RegistryAccess");
             Object minecraftServer = NativeProtocol.invoke(server, "getServer");
             Object registryAccess = NativeProtocol.invoke(minecraftServer, "registryAccess");
-            Class<?> factoryClass = Class.forName("net.minecraft.world.level.chunk.PalettedContainerFactory");
+            Class<?> factoryClass = Mappings.forName("net.minecraft.world.level.chunk.PalettedContainerFactory");
             Object factory = NativeProtocol.invokeStatic(factoryClass, "create", new Class<?>[]{registryAccessClass}, new Object[]{registryAccess});
             palettedContainerFactory = factory;
             return factory;
@@ -2512,20 +3874,23 @@ public final class RaytraceEngine {
         if (cached != null) {
             return cached;
         }
+        Object state = null;
         try {
-            Class<?> blocks = Class.forName("net.minecraft.world.level.block.Blocks");
-            Object block = NativeProtocol.staticField(blocks.getName(), material.name());
-            if (block == null) {
-                return null;
-            }
-            Object state = block.getClass().getMethod("defaultBlockState").invoke(block);
-            if (state != null) {
-                fakeStateCache.put(material, state);
-            }
-            return state;
+            // CraftBlockData#getState is the server's own state for this material on every version.
+            org.bukkit.block.data.BlockData data = material.createBlockData();
+            state = Mappings.method(data.getClass(), "getState").invoke(data);
         } catch (Throwable throwable) {
-            return null;
+            try {
+                Object block = NativeProtocol.staticField("net.minecraft.world.level.block.Blocks", material.name());
+                state = block == null ? null : Mappings.method(block.getClass(), "defaultBlockState").invoke(block);
+            } catch (Throwable ignored) {
+                // stays null
+            }
         }
+        if (state != null) {
+            fakeStateCache.put(material, state);
+        }
+        return state;
     }
 
 
@@ -2536,10 +3901,21 @@ public final class RaytraceEngine {
         }
         try {
             Object position = NativeProtocol.get(packet, "pos");
-            int x = (int) NativeProtocol.get(position, "x");
-            int y = (int) NativeProtocol.get(position, "y");
-            int z = (int) NativeProtocol.get(position, "z");
-            if (!isHiddenBlock(state, world, worldSettings, x, y, z)) {
+            int x = NativeProtocol.getInt(position, "x");
+            int y = NativeProtocol.getInt(position, "y");
+            int z = NativeProtocol.getInt(position, "z");
+            if (y < world.getMinHeight() || y >= worldSettings.maskCeilingY()) {
+                return packet;
+            }
+            Object newState = NativeProtocol.get(packet, "blockState");
+            boolean hidden;
+            if (state.isBlockVisible(x, y, z, config.blockGrid().size())) {
+                // An earned cell: only a valuable block placed out of sight is held back.
+                hidden = isHiddenValuable(state, world, worldSettings, x, y, z, newState);
+            } else {
+                hidden = masksUnearnedChange(state, world, x, y, z, newState, liveCeilings(world, worldSettings, x, z), true);
+            }
+            if (!hidden) {
                 return packet;
             }
             Object fakeState = fakeBlockStateFor(worldSettings, y);
@@ -2553,6 +3929,7 @@ public final class RaytraceEngine {
             }
             return copy;
         } catch (Throwable throwable) {
+            reportBlockReadFailure(throwable);
             return packet;
         }
     }
@@ -2577,14 +3954,36 @@ public final class RaytraceEngine {
                 return packet;
             }
             Object[] replacements = null;
+            // The live cutoff of each of the section's 256 columns, read once per packet (a reused per-thread buffer).
+            long[] columnCeilings = SECTION_CEILINGS.get();
+            Arrays.fill(columnCeilings, Long.MIN_VALUE);
+            int minY = world.getMinHeight();
+            int maskCeiling = worldSettings.maskCeilingY();
+            int gridSize = config.blockGrid().size();
             for (int i = 0; i < positions.length && i < states.length; i++) {
                 // The server packs a section-relative position as (x << 8) | (z << 4) | y.
                 short packed = positions[i];
                 int x = baseX + ((packed >> 8) & 15);
                 int y = baseY + (packed & 15);
                 int z = baseZ + ((packed >> 4) & 15);
-                if (!isHiddenBlock(state, world, worldSettings, x, y, z)) {
+                if (y < minY || y >= maskCeiling) {
                     continue;
+                }
+                if (state.isBlockVisible(x, y, z, gridSize)) {
+                    // An earned cell: only a valuable block placed out of sight is held back.
+                    if (!isHiddenValuable(state, world, worldSettings, x, y, z, states[i])) {
+                        continue;
+                    }
+                } else {
+                    int column = (packed >> 4) & 0xFF;
+                    long ceilings = columnCeilings[column];
+                    if (ceilings == Long.MIN_VALUE) {
+                        ceilings = liveCeilings(world, worldSettings, x, z);
+                        columnCeilings[column] = ceilings;
+                    }
+                    if (!masksUnearnedChange(state, world, x, y, z, states[i], ceilings, true)) {
+                        continue;
+                    }
                 }
                 Object fakeState = fakeBlockStateFor(worldSettings, y);
                 if (fakeState == null) {
@@ -2606,7 +4005,17 @@ public final class RaytraceEngine {
             }
             return copy;
         } catch (Throwable throwable) {
+            reportBlockReadFailure(throwable);
             return packet;
+        }
+    }
+
+    private final AtomicBoolean loggedFirstBlockReadFailure = new AtomicBoolean();
+
+    // A block change that cannot be read is passed on unchanged (dropping it would desync the client), so it is reported.
+    private void reportBlockReadFailure(Throwable throwable) {
+        if (loggedFirstBlockReadFailure.compareAndSet(false, true)) {
+            plugin.getLogger().warning("Raytrace could not read a block-change packet, so it was sent unmasked; hidden blocks changed this way may be visible. This server version needs a compatibility fix. (" + throwable + "; further occurrences are not logged.)");
         }
     }
 
@@ -2678,7 +4087,7 @@ public final class RaytraceEngine {
         if (blockY < world.getMinHeight() || blockY >= worldSettings.maskCeilingY()) {
             return false;
         }
-        if (state.isCellVisible(CellPos.of(blockX, blockY, blockZ, config.blockGrid().size()))) {
+        if (state.isBlockVisible(blockX, blockY, blockZ, config.blockGrid().size())) {
             return false;
         }
         return blockY < effectiveCeiling(world, worldSettings, blockX, blockZ);
@@ -2693,29 +4102,6 @@ public final class RaytraceEngine {
         }
     }
 
-    // Whether a cell holds terrain the viewer has not earned.
-    private boolean isMaskingCell(PlayerState state, World world, WorldSettings worldSettings, int cellX, int cellY, int cellZ, int gridSize) {
-        int minCellY = cellY * gridSize;
-        if (minCellY >= worldSettings.maskCeilingY()) {
-            return false;
-        }
-        if (state.isCellVisible(new CellPos(cellX, cellY, cellZ, gridSize))) {
-            return false;
-        }
-        UUID worldId = world.getUID();
-        int minBlockX = cellX * gridSize;
-        int minBlockZ = cellZ * gridSize;
-        for (int chunkX = minBlockX >> 4; chunkX <= (minBlockX + gridSize - 1) >> 4; chunkX++) {
-            for (int chunkZ = minBlockZ >> 4; chunkZ <= (minBlockZ + gridSize - 1) >> 4; chunkZ++) {
-                if (peekMaxHard(worldId, chunkX, chunkZ) > minCellY) {
-                    // Unknown chunks count as holding terrain: the safe answer.
-                    return true;
-                }
-            }
-        }
-        return false;
-    }
-
     // Whether every sample point on the entity silhouette is blocked.
     private boolean isEntityOccluded(PlayerState state, World world, WorldSettings worldSettings, double ex, double ey, double ez, double baseX, double baseY, double baseZ, double width, double height, int threshold, boolean packetThread) {
         width = Math.max(0.2, width);
@@ -2725,7 +4111,14 @@ public final class RaytraceEngine {
         double centerZ = baseZ;
 
         // One probe for all sample rays of this entity.
-        MaskProbe probe = new MaskProbe(state, world, worldSettings, config.blockGrid().size());
+        MaskProbe probe;
+        if (packetThread) {
+            probe = new MaskProbe(state, world, worldSettings, config.blockGrid().size());
+        } else if (state.entityProbe == null) {
+            probe = state.entityProbe = new MaskProbe(state, world, worldSettings, config.blockGrid().size());
+        } else {
+            probe = state.entityProbe.reset(state, world, worldSettings, config.blockGrid().size());
+        }
         // The centre ray settles the common "plainly visible" case immediately.
         if (!isPointHidden(probe, ex, ey, ez, centerX, centerY, centerZ, threshold, packetThread)) {
             return false;
@@ -2766,25 +4159,65 @@ public final class RaytraceEngine {
     }
 
     // Stops a sight line at the first cell of terrain the viewer still sees as fake.
-    private final class MaskProbe implements BlockRay.CellVisitor {
-        final PlayerState state;
-        final World world;
-        final WorldSettings worldSettings;
-        final int gridSize;
+    final class MaskProbe implements BlockRay.CellVisitor {
+        PlayerState state;
+        World world;
+        WorldSettings worldSettings;
+        int gridSize;
+        int maskCeilingY;
+        // This world's chunk bounds, looked up once for every ray of the entity.
+        com.heonezen.raytrace.util.ConcurrentLongMap<CeilingEntry> bounds;
+        long now;
+        // The chunk asked last and its bound: the cells of a sight line come chunk by chunk.
+        long lastChunk;
+        int lastBound;
         boolean masked;
 
         MaskProbe(PlayerState state, World world, WorldSettings worldSettings, int gridSize) {
+            reset(state, world, worldSettings, gridSize);
+        }
+
+        MaskProbe reset(PlayerState state, World world, WorldSettings worldSettings, int gridSize) {
             this.state = state;
             this.world = world;
             this.worldSettings = worldSettings;
             this.gridSize = gridSize;
+            this.maskCeilingY = worldSettings.maskCeilingY();
+            this.bounds = pointCeilings.get(world.getUID());
+            this.now = System.nanoTime();
+            this.lastChunk = Long.MIN_VALUE;
+            this.lastBound = 0;
+            this.masked = false;
+            return this;
+        }
+
+        // The highest masked Y of a chunk if known, otherwise MAX_VALUE (unknown counts as holding terrain: the safe answer).
+        private int bound(int chunkX, int chunkZ) {
+            long key = chunkKey(chunkX, chunkZ);
+            if (key != lastChunk) {
+                CeilingEntry entry = bounds == null ? null : bounds.get(key);
+                lastBound = entry != null && entry.boundUntil() > now ? entry.maxHard() : Integer.MAX_VALUE;
+                lastChunk = key;
+            }
+            return lastBound;
         }
 
         @Override
         public boolean visit(int cellX, int cellY, int cellZ) {
-            if (isMaskingCell(state, world, worldSettings, cellX, cellY, cellZ, gridSize)) {
-                masked = true;
-                return false;
+            // Whether this cell holds terrain the viewer has not earned (isMaskingCell, without its lookups per cell).
+            int minCellY = cellY * gridSize;
+            if (minCellY >= maskCeilingY || state.isCellVisible(cellX, cellY, cellZ, gridSize)) {
+                return true;
+            }
+            int minBlockX = cellX * gridSize;
+            int minBlockZ = cellZ * gridSize;
+            for (int chunkX = minBlockX >> 4; chunkX <= (minBlockX + gridSize - 1) >> 4; chunkX++) {
+                for (int chunkZ = minBlockZ >> 4; chunkZ <= (minBlockZ + gridSize - 1) >> 4; chunkZ++) {
+                    if (bound(chunkX, chunkZ) > minCellY) {
+                        masked = true;
+                        return false;
+                    }
+                }
             }
             return true;
         }
@@ -2834,7 +4267,8 @@ public final class RaytraceEngine {
                 }
                 return;
             }
-            state.startEntityPass(new ArrayList<>(nearby), state.beginEntityScan());
+            // The server hands out a fresh list each call, so it is kept as it is instead of being copied.
+            state.startEntityPass(nearby instanceof List<Entity> list ? list : new ArrayList<>(nearby), state.beginEntityScan());
         }
         List<Entity> pass = state.entityPass();
         int scanId = state.entityPassId();
@@ -2858,12 +4292,33 @@ public final class RaytraceEngine {
                 return;
             }
             Entity entity = pass.get(index);
+            try {
+                judgeEntity(player, state, worldSettings, world, entity, ex, ey, ez, threshold, vehicleId, viewerPassengers, scanId, tick, cellVersion);
+            } catch (RuntimeException exception) {
+                // One entity that cannot be judged is skipped; it must not stall the pass (it would fail again every tick).
+                if (loggedFirstEntityFailure.compareAndSet(false, true)) {
+                    plugin.getLogger().log(Level.WARNING, "Raytrace could not judge an entity for " + player.getName() + "; it was skipped (further occurrences are not logged)", exception);
+                }
+            }
+        }
+
+        state.finishEntityPass();
+        sweepUnjudgedHidden(player, state, worldSettings, world, ex, ey, ez, radius, scanId);
+        state.endEntityScan(scanId);
+    }
+
+    private final AtomicBoolean loggedFirstEntityFailure = new AtomicBoolean();
+
+    // One entity of the pass: decide hidden or visible and apply it.
+    private void judgeEntity(Player player, PlayerState state, WorldSettings worldSettings, World world, Entity entity, double ex, double ey, double ez, int threshold, int vehicleId, List<Entity> viewerPassengers, int scanId, long tick, int cellVersion) {
+        if (entity != null) {
             EntitySnapshot snapshot = EntitySnapshot.read(entity);
             if (snapshot == null || !snapshot.valid() || !worldSettings.hides(snapshot.kind())) {
-                continue;
+                return;
             }
             int entityId = snapshot.entityId();
-            boolean attached = entityId == vehicleId || containsEntityId(viewerPassengers, entityId) || isViewersProjectile(entity, player);
+            // The viewer's own projectiles are known from their spawn packets: asking the entity for its shooter is not allowed off its region on Folia.
+            boolean attached = entityId == vehicleId || containsEntityId(viewerPassengers, entityId) || state.isOwnProjectile(entityId);
             PlayerState.EntityCheck check = state.entityCheck(entityId);
             boolean shouldHide;
             boolean terrainHidden = false;
@@ -2934,11 +4389,15 @@ public final class RaytraceEngine {
                 }
             }
         }
+    }
 
-        state.finishEntityPass();
-
-        // Hidden entities this pass did not judge: gone, beyond the scan radius, or spawned after the pass took its list.
-        for (PlayerState.HiddenEntity entry : List.copyOf(state.hiddenEntities())) {
+    // Hidden entities this pass did not judge: gone, beyond the scan radius, or spawned after the pass took its list.
+    private void sweepUnjudgedHidden(Player player, PlayerState state, WorldSettings worldSettings, World world, double ex, double ey, double ez, double radius, int scanId) {
+        if (!state.hasHiddenEntities()) {
+            return;
+        }
+        Object worldLevel = NmsBlockReader.levelOf(world);
+        for (PlayerState.HiddenEntity entry : state.hiddenEntities()) {
             PlayerState.EntityCheck check = state.entityCheck(entry.id);
             if (check != null && check.scanId == scanId) {
                 continue;
@@ -2953,37 +4412,20 @@ public final class RaytraceEngine {
                 state.unhideEntity(entry.id);
                 continue;
             }
-            Location location = locationIn(entity, world);
-            if (location != null && Math.abs(location.getX() - ex) <= radius && Math.abs(location.getY() - ey) <= radius && Math.abs(location.getZ() - ez) <= radius) {
+            // Raw reads only: on Folia this entity may belong to another region, where the Bukkit getters throw.
+            EntitySnapshot where = EntitySnapshot.read(entity);
+            boolean here = where != null && where.valid() && worldLevel != null && EntitySnapshot.levelOf(entity) == worldLevel;
+            if (here && Math.abs(where.x() - ex) <= radius && Math.abs(where.y() - ey) <= radius && Math.abs(where.z() - ez) <= radius) {
                 // Within the scan box but not in this pass's list (it arrived after the list was taken): the next pass judges it.
                 continue;
             }
-            if (location != null && isEntityInHiddenTerrain(state, world, worldSettings, location.getX(), location.getY(), location.getZ())) {
+            if (here && isEntityInHiddenTerrain(state, world, worldSettings, where.x(), where.y(), where.z())) {
                 // Still alive outside the scan radius but underground in unrevealed terrain: keep it hidden.
                 continue;
             }
             // Alive but outside the managed radius: do not withhold it forever.
             revealEntity(player, state, entry.id);
         }
-        state.endEntityScan(scanId);
-    }
-
-    // The entity's location if it is in this world, otherwise null. Runs on the region thread.
-    private static Location locationIn(Entity entity, World world) {
-        try {
-            World entityWorld = entity.getWorld();
-            if (entityWorld == null || !entityWorld.getUID().equals(world.getUID())) {
-                return null;
-            }
-            return entity.getLocation();
-        } catch (RuntimeException exception) {
-            return null;
-        }
-    }
-
-    // The viewer's own arrow, trident or fishing hook.
-    private static boolean isViewersProjectile(Entity entity, Player viewer) {
-        return entity instanceof org.bukkit.entity.Projectile projectile && viewer.equals(projectile.getShooter());
     }
 
     private static boolean containsEntityId(List<Entity> entities, int entityId) {
@@ -3085,7 +4527,7 @@ public final class RaytraceEngine {
     private Entity regionOwnedEntity(UUID uuid) {
         try {
             Entity entity = Bukkit.getEntity(uuid);
-            return entity != null && Bukkit.isOwnedByCurrentRegion(entity) ? entity : null;
+            return entity != null && Scheduling.owns(entity) ? entity : null;
         } catch (Throwable throwable) {
             return null;
         }
@@ -3104,7 +4546,11 @@ public final class RaytraceEngine {
     private record RayCounts(int front, int side, int back, int vertical) {}
 
     // A canonical ray pattern facing +Z, rotated onto the player at scan time; yawStep/pitchStep are the ray spacing in radians.
-    record RayPlan(int count, float[] xs, float[] ys, float[] zs, double yawStep, double pitchStep) {}
+    // frontCount: the first rays, within FRONT_CONE_DEGREES of the look direction (what is on the screen), cast first while moving.
+    record RayPlan(int count, float[] xs, float[] ys, float[] zs, double yawStep, double pitchStep, int frontCount) {}
+
+    // About the screen: half of the default field of view across the diagonal.
+    static final double FRONT_CONE_DEGREES = 50.0;
 
     private record ChunkXZ(int x, int z) {}
 }

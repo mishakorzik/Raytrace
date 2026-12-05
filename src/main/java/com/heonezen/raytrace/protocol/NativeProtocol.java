@@ -1,5 +1,6 @@
 package com.heonezen.raytrace.protocol;
 
+import com.heonezen.raytrace.util.Mappings;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.Channel;
@@ -45,7 +46,7 @@ public final class NativeProtocol {
 
     static {
         try {
-            NO_FIELD = NativeProtocol.class.getDeclaredField("NO_FIELD");
+            NO_FIELD = Mappings.declaredField(NativeProtocol.class, "NO_FIELD");
         } catch (NoSuchFieldException exception) {
             throw new ExceptionInInitializerError(exception);
         }
@@ -55,7 +56,7 @@ public final class NativeProtocol {
 
     static {
         try {
-            NO_METHOD = NativeProtocol.class.getDeclaredMethod("failure", Throwable.class);
+            NO_METHOD = Mappings.declaredMethod(NativeProtocol.class, "failure", Throwable.class);
         } catch (NoSuchMethodException exception) {
             throw new ExceptionInInitializerError(exception);
         }
@@ -97,7 +98,7 @@ public final class NativeProtocol {
         Class<?> current = owner;
         while (current != null) {
             try {
-                Field found = current.getDeclaredField(name);
+                Field found = Mappings.declaredField(current, name);
                 found.setAccessible(true);
                 return found;
             } catch (NoSuchFieldException ignored) {
@@ -118,6 +119,15 @@ public final class NativeProtocol {
         }
     }
 
+    public static int getInt(Object target, String name) {
+        Field field = field(target.getClass(), name);
+        try {
+            return field.getType() == int.class ? field.getInt(target) : ((Number) field.get(target)).intValue();
+        } catch (IllegalAccessException exception) {
+            throw failure(exception);
+        }
+    }
+
     public static void set(Object target, String name, Object value) {
         Field field = field(target.getClass(), name);
         try {
@@ -129,7 +139,7 @@ public final class NativeProtocol {
 
     public static Object staticField(String className, String name) {
         try {
-            Field found = Class.forName(className).getDeclaredField(name);
+            Field found = Mappings.declaredField(Mappings.forName(className), name);
             found.setAccessible(true);
             return found.get(null);
         } catch (ReflectiveOperationException exception) {
@@ -142,7 +152,7 @@ public final class NativeProtocol {
         Method cached = methods.get(name);
         if (cached == null) {
             try {
-                cached = owner.getMethod(name);
+                cached = Mappings.method(owner, name);
                 cached.setAccessible(true);
             } catch (ReflectiveOperationException | RuntimeException exception) {
                 cached = NO_METHOD;
@@ -160,10 +170,13 @@ public final class NativeProtocol {
         return cached;
     }
 
+    // Shared empty argument list: a bare invoke(target) would allocate a new empty array per call.
+    private static final Object[] NO_ARGS = new Object[0];
+
     // Invokes a no-argument method by name.
     public static Object invoke(Object target, String name) {
         try {
-            return zeroArgMethod(target.getClass(), name).invoke(target);
+            return zeroArgMethod(target.getClass(), name).invoke(target, NO_ARGS);
         } catch (ReflectiveOperationException exception) {
             throw failure(exception);
         }
@@ -172,12 +185,53 @@ public final class NativeProtocol {
     // Invokes a static method by name.
     public static Object invokeStatic(Class<?> owner, String name, Class<?>[] types, Object[] args) {
         try {
-            Method method = owner.getMethod(name, types);
+            Method method = Mappings.method(owner, name, types);
             method.setAccessible(true);
             return method.invoke(null, args);
         } catch (ReflectiveOperationException exception) {
             throw failure(exception);
         }
+    }
+
+    // Invokes a no-argument method if the class has it, otherwise null; never throws for a missing method.
+    public static Object invokeIfPresent(Object target, String name) {
+        if (target == null) {
+            return null;
+        }
+        Method method = lookupZeroArgMethod(target.getClass(), name);
+        if (method == NO_METHOD) {
+            return null;
+        }
+        try {
+            return method.invoke(target, NO_ARGS);
+        } catch (ReflectiveOperationException | RuntimeException exception) {
+            return null;
+        }
+    }
+
+    // The dimension key a login or respawn packet sends the client into, or null:
+    // commonPlayerSpawnInfo().dimension() since 1.20.2, dimension() / getDimension() on the packet before.
+    public static Object spawnDimension(Object packet) {
+        Object info = invokeIfPresent(packet, "commonPlayerSpawnInfo");
+        Object source = info != null ? info : packet;
+        Object key = invokeIfPresent(source, "dimension");
+        return key != null ? key : invokeIfPresent(source, "getDimension");
+    }
+
+    // Whether a class has a no-argument method or a field of this name (cached like every lookup).
+    public static boolean hasMember(Class<?> type, String name) {
+        return lookupZeroArgMethod(type, name) != NO_METHOD || lookupField(type, name) != NO_FIELD;
+    }
+
+    // Whether readEntityId finds an int id field in this class.
+    public static boolean hasIntField(Class<?> type, String... names) {
+        for (String name : names) {
+            Field found = lookupField(type, name);
+            if (found != NO_FIELD && found.getType() == int.class) {
+                return true;
+            }
+        }
+        return false;
     }
 
     // Reads the first of several numeric accessors a class has, without throwing.
@@ -187,7 +241,7 @@ public final class NativeProtocol {
             Method method = lookupZeroArgMethod(type, name);
             if (method != NO_METHOD) {
                 try {
-                    Object value = method.invoke(target);
+                    Object value = method.invoke(target, NO_ARGS);
                     if (value instanceof Number number) {
                         return number;
                     }
@@ -310,7 +364,7 @@ public final class NativeProtocol {
             Class<?> type = connection.getClass();
             SendBinding binding = sendBinding;
             if (binding == null || binding.type() != type) {
-                Method method = type.getMethod("send", Class.forName("net.minecraft.network.protocol.Packet"));
+                Method method = Mappings.method(type, "send", Mappings.forName("net.minecraft.network.protocol.Packet"));
                 MethodHandle handle = MethodHandles.publicLookup().unreflect(method).asType(MethodType.methodType(void.class, Object.class, Object.class));
                 binding = new SendBinding(type, handle);
                 sendBinding = binding;
@@ -328,7 +382,7 @@ public final class NativeProtocol {
         try {
             Constructor<?> constructor = removeEntitiesConstructor;
             if (constructor == null) {
-                Class<?> packetClass = Class.forName("net.minecraft.network.protocol.game.ClientboundRemoveEntitiesPacket");
+                Class<?> packetClass = Mappings.forName("net.minecraft.network.protocol.game.ClientboundRemoveEntitiesPacket");
                 constructor = packetClass.getConstructor(int[].class);
                 removeEntitiesConstructor = constructor;
             }
@@ -340,14 +394,21 @@ public final class NativeProtocol {
 
     private static volatile Constructor<?> bundleConstructor;
 
-    // The packets inside a bundle, or null if this server does not expose them.
+    private static final String[] BUNDLE_FIELDS = {"packets"};
+
+    // The packets inside a bundle (read-only, may be the bundle's own list), or null if this server does not expose them.
+    @SuppressWarnings("unchecked")
     public static List<Object> bundleSubPackets(Object bundle) {
         try {
             Object value;
             try {
                 value = invoke(bundle, "subPackets");
             } catch (RuntimeException missing) {
-                value = readFirstField(bundle, "packets");
+                value = readFirstField(bundle, BUNDLE_FIELDS);
+            }
+            if (value instanceof List<?> list) {
+                // Callers only read it, so the bundle's own list is used without a copy.
+                return (List<Object>) list;
             }
             if (!(value instanceof Iterable<?> iterable)) {
                 return null;
@@ -376,11 +437,32 @@ public final class NativeProtocol {
         }
     }
 
+    // The client handles at most this many packets in one bundle.
+    public static final int MAX_BUNDLE_PACKETS = 4096;
+
+    private static final Constructor<?> GAME_BUNDLE = gameBundleConstructor();
+
+    // The game bundle (1.19.4+) constructor, looked up once; null on servers without bundles.
+    private static Constructor<?> gameBundleConstructor() {
+        try {
+            return Mappings.forName("net.minecraft.network.protocol.game.ClientboundBundlePacket").getConstructor(Iterable.class);
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError exception) {
+            return null;
+        }
+    }
+
+    // Whether this server can send packets as one bundle, which the client applies within a single tick.
+    public static boolean bundlesSupported() {
+        return GAME_BUNDLE != null;
+    }
+
     // A new game bundle holding these packets, or null if it cannot be built.
     public static Object newGameBundle(List<Object> packets) {
+        if (GAME_BUNDLE == null || packets.size() > MAX_BUNDLE_PACKETS) {
+            return null;
+        }
         try {
-            Class<?> type = Class.forName("net.minecraft.network.protocol.game.ClientboundBundlePacket");
-            return type.getConstructor(Iterable.class).newInstance(packets);
+            return GAME_BUNDLE.newInstance(packets);
         } catch (ReflectiveOperationException | RuntimeException exception) {
             return null;
         }
@@ -405,13 +487,13 @@ public final class NativeProtocol {
         @SuppressWarnings({"unchecked", "rawtypes"})
         private static Waypoints create() {
             try {
-                Class<?> packet = Class.forName("net.minecraft.network.protocol.game.ClientboundTrackedWaypointPacket");
-                Class<?> operation = Class.forName("net.minecraft.network.protocol.game.ClientboundTrackedWaypointPacket$Operation");
-                Class<?> waypoint = Class.forName("net.minecraft.world.waypoints.TrackedWaypoint");
-                Class<?> icon = Class.forName("net.minecraft.world.waypoints.Waypoint$Icon");
+                Class<?> packet = Mappings.forName("net.minecraft.network.protocol.game.ClientboundTrackedWaypointPacket");
+                Class<?> operation = Mappings.forName("net.minecraft.network.protocol.game.ClientboundTrackedWaypointPacket$Operation");
+                Class<?> waypoint = Mappings.forName("net.minecraft.world.waypoints.TrackedWaypoint");
+                Class<?> icon = Mappings.forName("net.minecraft.world.waypoints.Waypoint$Icon");
                 Constructor<?> constructor = packet.getConstructor(operation, waypoint);
-                Method azimuth = waypoint.getMethod("setAzimuth", java.util.UUID.class, icon, float.class);
-                Method remove = packet.getMethod("removeWaypoint", java.util.UUID.class);
+                Method azimuth = Mappings.method(waypoint, "setAzimuth", java.util.UUID.class, icon, float.class);
+                Method remove = Mappings.method(packet, "removeWaypoint", java.util.UUID.class);
                 return new Waypoints(constructor, azimuth, remove, (Class<? extends Enum>) operation);
             } catch (Throwable throwable) {
                 return null;
@@ -464,9 +546,9 @@ public final class NativeProtocol {
     // @return a problem rewriting bundles, or null
     public static String bundleSupportProblem() {
         try {
-            Class<?> bundle = Class.forName("net.minecraft.network.protocol.game.ClientboundBundlePacket");
+            Class<?> bundle = Mappings.forName("net.minecraft.network.protocol.game.ClientboundBundlePacket");
             bundle.getConstructor(Iterable.class);
-            if (!Iterable.class.isAssignableFrom(bundle.getMethod("subPackets").getReturnType())) {
+            if (!Iterable.class.isAssignableFrom(Mappings.method(bundle, "subPackets").getReturnType())) {
                 return "the bundle packet no longer exposes its packets as an Iterable";
             }
             return null;
@@ -506,8 +588,8 @@ public final class NativeProtocol {
             if (cached != null && cached.getDeclaringClass() == packetClass) {
                 return cached;
             }
-            Class<?> blockPos = Class.forName("net.minecraft.core.BlockPos");
-            Class<?> blockState = Class.forName("net.minecraft.world.level.block.state.BlockState");
+            Class<?> blockPos = Mappings.forName("net.minecraft.core.BlockPos");
+            Class<?> blockState = Mappings.forName("net.minecraft.world.level.block.state.BlockState");
             Constructor<?> constructor = packetClass.getConstructor(blockPos, blockState);
             blockUpdateConstructor = constructor;
             return constructor;
@@ -518,9 +600,9 @@ public final class NativeProtocol {
         if (short2ObjectMapConstructor == null || short2ObjectMapPut == null) {
             synchronized (NativeProtocol.class) {
                 if (short2ObjectMapConstructor == null || short2ObjectMapPut == null) {
-                    Class<?> mapClass = Class.forName("it.unimi.dsi.fastutil.shorts.Short2ObjectOpenHashMap");
+                    Class<?> mapClass = Mappings.forName("it.unimi.dsi.fastutil.shorts.Short2ObjectOpenHashMap");
                     short2ObjectMapConstructor = mapClass.getConstructor(short[].class, Object[].class);
-                    short2ObjectMapPut = mapClass.getMethod("put", short.class, Object.class);
+                    short2ObjectMapPut = Mappings.method(mapClass, "put", short.class, Object.class);
                 }
             }
         }
@@ -539,7 +621,10 @@ public final class NativeProtocol {
                 }
             }
             Constructor<?> constructor = sectionUpdateConstructor(packet.getClass());
-            return constructor.newInstance(get(packet, "sectionPos"), map);
+            if (constructor.getParameterCount() == 2) {
+                return constructor.newInstance(get(packet, "sectionPos"), map);
+            }
+            return constructor.newInstance(get(packet, "sectionPos"), map, get(packet, "suppressLightUpdates"));
         } catch (Throwable throwable) {
             return null;
         }
@@ -551,8 +636,8 @@ public final class NativeProtocol {
             resolveShortMap();
             Method factory = sectionPosOf;
             if (factory == null) {
-                Class<?> sectionPos = Class.forName("net.minecraft.core.SectionPos");
-                factory = sectionPos.getMethod("of", int.class, int.class, int.class);
+                Class<?> sectionPos = Mappings.forName("net.minecraft.core.SectionPos");
+                factory = Mappings.method(sectionPos, "of", int.class, int.class, int.class);
                 sectionPosOf = factory;
             }
             short[] usedPositions = java.util.Arrays.copyOf(positions, count);
@@ -561,10 +646,11 @@ public final class NativeProtocol {
             Object section = factory.invoke(null, sectionX, sectionY, sectionZ);
             Class<?> packetClass = sectionUpdatePacketClass;
             if (packetClass == null) {
-                packetClass = Class.forName("net.minecraft.network.protocol.game.ClientboundSectionBlocksUpdatePacket");
+                packetClass = Mappings.forName("net.minecraft.network.protocol.game.ClientboundSectionBlocksUpdatePacket");
                 sectionUpdatePacketClass = packetClass;
             }
-            return sectionUpdateConstructor(packetClass).newInstance(section, map);
+            Constructor<?> constructor = sectionUpdateConstructor(packetClass);
+            return constructor.getParameterCount() == 2 ? constructor.newInstance(section, map) : constructor.newInstance(section, map, false);
         } catch (Throwable throwable) {
             return null;
         }
@@ -580,11 +666,20 @@ public final class NativeProtocol {
             if (cached != null && cached.getDeclaringClass() == packetClass) {
                 return cached;
             }
-            Class<?> sectionPos = Class.forName("net.minecraft.core.SectionPos");
-            Class<?> mapInterface = Class.forName("it.unimi.dsi.fastutil.shorts.Short2ObjectMap");
-            Constructor<?> constructor = packetClass.getConstructor(sectionPos, mapInterface);
+            Class<?> sectionPos = Mappings.forName("net.minecraft.core.SectionPos");
+            Class<?> mapInterface = Mappings.forName("it.unimi.dsi.fastutil.shorts.Short2ObjectMap");
+            Constructor<?> constructor = sectionUpdateConstructor(packetClass, sectionPos, mapInterface);
             sectionUpdateConstructor = constructor;
             return constructor;
+        }
+    }
+
+    // (SectionPos, map) since 1.20; before that a trailing suppressLightUpdates flag.
+    private static Constructor<?> sectionUpdateConstructor(Class<?> packetClass, Class<?> sectionPos, Class<?> mapInterface) throws NoSuchMethodException {
+        try {
+            return packetClass.getConstructor(sectionPos, mapInterface);
+        } catch (NoSuchMethodException older) {
+            return packetClass.getConstructor(sectionPos, mapInterface, boolean.class);
         }
     }
 
@@ -637,6 +732,39 @@ public final class NativeProtocol {
         // Direct handles for the two calls the per-block loops make thousands of times.
         final MethodHandle getHandle;
         final MethodHandle getAndSetHandle;
+        // All four or none.
+        final MethodHandle readHandle;
+        final MethodHandle writeHandle;
+        final MethodHandle recalcHandle;
+        final MethodHandle statesHandle;
+
+        void read(Object section, Object buffer) throws Throwable {
+            if (readHandle != null) {
+                readHandle.invokeExact(section, buffer);
+            } else {
+                sectionRead.invoke(section, buffer);
+            }
+        }
+
+        void write(Object section, Object buffer) throws Throwable {
+            if (writeHandle != null) {
+                writeHandle.invokeExact(section, buffer);
+            } else {
+                sectionWrite.invoke(section, buffer);
+            }
+        }
+
+        void recalc(Object section) throws Throwable {
+            if (recalcHandle != null) {
+                recalcHandle.invokeExact(section);
+            } else {
+                sectionRecalc.invoke(section);
+            }
+        }
+
+        Object states(Object section) throws Throwable {
+            return statesHandle != null ? (Object) statesHandle.invokeExact(section) : getStates.invoke(section);
+        }
         final java.lang.reflect.Constructor<?> sectionConstructor;
         final java.lang.reflect.Constructor<?> bufferConstructor;
         final java.lang.reflect.Constructor<?> singleValueContainer;
@@ -647,16 +775,16 @@ public final class NativeProtocol {
         final boolean requiresFactory;
 
         private ChunkFormat() throws ReflectiveOperationException {
-            Class<?> containerClass = Class.forName("net.minecraft.world.level.chunk.PalettedContainer");
-            Class<?> sectionClass = Class.forName("net.minecraft.world.level.chunk.LevelChunkSection");
-            Class<?> bufferClass = Class.forName("net.minecraft.network.FriendlyByteBuf");
+            Class<?> containerClass = Mappings.forName("net.minecraft.world.level.chunk.PalettedContainer");
+            Class<?> sectionClass = Mappings.forName("net.minecraft.world.level.chunk.LevelChunkSection");
+            Class<?> bufferClass = Mappings.forName("net.minecraft.network.FriendlyByteBuf");
             Class<?> strategyClass = strategyClass();
-            sectionRead = sectionClass.getMethod("read", bufferClass);
-            sectionWrite = sectionClass.getMethod("write", bufferClass);
-            sectionRecalc = sectionClass.getMethod("recalcBlockCounts");
-            getStates = sectionClass.getMethod("getStates");
-            get = containerClass.getMethod("get", int.class, int.class, int.class);
-            getAndSet = containerClass.getMethod("getAndSet", int.class, int.class, int.class, Object.class);
+            sectionRead = Mappings.method(sectionClass, "read", bufferClass);
+            sectionWrite = Mappings.method(sectionClass, "write", bufferClass);
+            sectionRecalc = Mappings.method(sectionClass, "recalcBlockCounts");
+            getStates = Mappings.method(sectionClass, "getStates");
+            get = Mappings.method(containerClass, "get", int.class, int.class, int.class);
+            getAndSet = Mappings.method(containerClass, "getAndSet", int.class, int.class, int.class, Object.class);
             MethodHandle directGet = null;
             MethodHandle directGetAndSet = null;
             try {
@@ -667,8 +795,27 @@ public final class NativeProtocol {
             }
             getHandle = directGet;
             getAndSetHandle = directGetAndSet;
+            // The per-section calls, as handles too: Method.invoke builds an argument array on every call.
+            MethodHandle read = null;
+            MethodHandle write = null;
+            MethodHandle recalc = null;
+            MethodHandle states = null;
+            try {
+                MethodHandles.Lookup lookup = MethodHandles.publicLookup();
+                read = lookup.unreflect(sectionRead).asType(MethodType.methodType(void.class, Object.class, Object.class));
+                write = lookup.unreflect(sectionWrite).asType(MethodType.methodType(void.class, Object.class, Object.class));
+                recalc = lookup.unreflect(sectionRecalc).asType(MethodType.methodType(void.class, Object.class));
+                states = lookup.unreflect(getStates).asType(MethodType.methodType(Object.class, Object.class));
+            } catch (IllegalAccessException | RuntimeException ignored) {
+                read = null;
+            }
+            boolean handles = read != null && write != null && recalc != null && states != null;
+            readHandle = handles ? read : null;
+            writeHandle = handles ? write : null;
+            recalcHandle = handles ? recalc : null;
+            statesHandle = handles ? states : null;
             bufferConstructor = bufferClass.getConstructor(ByteBuf.class);
-            strategyField = containerClass.getDeclaredField("strategy");
+            strategyField = Mappings.declaredField(containerClass, "strategy");
             strategyField.setAccessible(true);
 
             // 1.21.5+ builds sections from a PalettedContainerFactory; 1.21.4 and older use the biome registry directly, with no factory class.
@@ -679,7 +826,7 @@ public final class NativeProtocol {
             Object blockRegistry = null;
             Object biomeRegistry = null;
             try {
-                Class<?> factoryClass = Class.forName("net.minecraft.world.level.chunk.PalettedContainerFactory");
+                Class<?> factoryClass = Mappings.forName("net.minecraft.world.level.chunk.PalettedContainerFactory");
                 modernSection = sectionClass.getConstructor(factoryClass);
                 modernSingle = containerClass.getConstructor(Object.class, strategyClass);
             } catch (Throwable modernFailure) {
@@ -688,7 +835,8 @@ public final class NativeProtocol {
                 biomeRegistry = biomeRegistry();
                 for (java.lang.reflect.Constructor<?> candidate : sectionClass.getConstructors()) {
                     Class<?>[] parameters = candidate.getParameterTypes();
-                    if (parameters.length == 1 && parameters[0].isInstance(biomeRegistry)) {
+                    // (registry) on 1.20 - 1.21.4; (int sectionY, registry) before 1.20.
+                    if ((parameters.length == 1 && parameters[0].isInstance(biomeRegistry)) || (parameters.length == 2 && parameters[0] == int.class && parameters[1].isInstance(biomeRegistry))) {
                         oldSection = candidate;
                         break;
                     }
@@ -724,15 +872,19 @@ public final class NativeProtocol {
         // The container strategy class; its package moved in newer builds.
         private static Class<?> strategyClass() throws ClassNotFoundException {
             try {
-                return Class.forName("net.minecraft.world.level.chunk.PalettedContainer$Strategy");
+                return Mappings.forName("net.minecraft.world.level.chunk.PalettedContainer$Strategy");
             } catch (ClassNotFoundException ignored) {
-                return Class.forName("net.minecraft.world.level.chunk.Strategy");
+                return Mappings.forName("net.minecraft.world.level.chunk.Strategy");
             }
         }
 
         // A new section in the server's own format, ready to be read from a packet buffer.
         Object newSection(Object factory) throws ReflectiveOperationException {
-            return sectionConstructor.newInstance(requiresFactory ? factory : legacyBiomeRegistry);
+            if (requiresFactory) {
+                return sectionConstructor.newInstance(factory);
+            }
+            // The section Y of a pre-1.20 section is never read when decoding and re-encoding.
+            return sectionConstructor.getParameterCount() == 2 ? sectionConstructor.newInstance(0, legacyBiomeRegistry) : sectionConstructor.newInstance(legacyBiomeRegistry);
         }
 
         // A one-value block-state container, the smallest encoding of "all of this is stone".
@@ -744,26 +896,46 @@ public final class NativeProtocol {
         }
 
         private static Object blockStateRegistry() throws ReflectiveOperationException {
-            Class<?> blocks = Class.forName("net.minecraft.world.level.block.Block");
-            java.lang.reflect.Field field = blocks.getField("BLOCK_STATE_REGISTRY");
+            Class<?> blocks = Mappings.forName("net.minecraft.world.level.block.Block");
+            java.lang.reflect.Field field = Mappings.field(blocks, "BLOCK_STATE_REGISTRY");
             return field.get(null);
         }
 
         private static Object biomeRegistry() throws ReflectiveOperationException {
             Object craftServer = org.bukkit.Bukkit.getServer();
-            Object minecraftServer = craftServer.getClass().getMethod("getServer").invoke(craftServer);
-            Object registryAccess = minecraftServer.getClass().getMethod("registryAccess").invoke(minecraftServer);
-            Class<?> resourceKey = Class.forName("net.minecraft.resources.ResourceKey");
-            Class<?> registries = Class.forName("net.minecraft.core.registries.Registries");
-            Object biomeKey = registries.getField("BIOME").get(null);
-            Class<?> registryAccessClass = Class.forName("net.minecraft.core.RegistryAccess");
-            return registryAccessClass.getMethod("lookupOrThrow", resourceKey).invoke(registryAccess, biomeKey);
+            Object minecraftServer = Mappings.method(craftServer.getClass(), "getServer").invoke(craftServer);
+            Object registryAccess = Mappings.method(minecraftServer.getClass(), "registryAccess").invoke(minecraftServer);
+            Class<?> resourceKey = Mappings.forName("net.minecraft.resources.ResourceKey");
+            Object biomeKey;
+            try {
+                biomeKey = Mappings.field(Mappings.forName("net.minecraft.core.registries.Registries"), "BIOME").get(null);
+            } catch (ClassNotFoundException older) {
+                // Before 1.19.3 the registry keys live on Registry itself.
+                biomeKey = Mappings.field(Mappings.forName("net.minecraft.core.Registry"), "BIOME_REGISTRY").get(null);
+            }
+            Class<?> registryAccessClass = Mappings.forName("net.minecraft.core.RegistryAccess");
+            // registryOrThrow on 1.20.5 - 1.21.1, lookupOrThrow since 1.21.2. Before 1.21.2 lookupOrThrow also exists but returns a
+            // RegistryLookup, which the section constructor does not take, so only a method returning a Registry counts.
+            Class<?> registryClass = Mappings.forName("net.minecraft.core.Registry");
+            for (String name : new String[]{"registryOrThrow", "lookupOrThrow"}) {
+                try {
+                    Method method = Mappings.method(registryAccessClass, name, resourceKey);
+                    if (registryClass.isAssignableFrom(method.getReturnType())) {
+                        return method.invoke(registryAccess, biomeKey);
+                    }
+                } catch (NoSuchMethodException ignored) {
+                    // next name
+                }
+            }
+            throw new NoSuchMethodException("RegistryAccess has no method returning the biome Registry");
         }
 
         // After a failed setup the next try waits, so an unsupported server does not redo it per chunk.
         private static final long RETRY_DELAY_NANOS = 30_000_000_000L;
         private static volatile boolean failedOnce;
         private static volatile long retryAtNanos;
+        // Why the last setup failed, for the startup warning.
+        private static volatile String failure = "unknown";
 
         static ChunkFormat get() {
             ChunkFormat current = instance;
@@ -784,6 +956,7 @@ public final class NativeProtocol {
                         // A broken server must disable chunk masking, not crash the plugin.
                         retryAtNanos = System.nanoTime() + RETRY_DELAY_NANOS;
                         failedOnce = true;
+                        failure = String.valueOf(throwable instanceof java.lang.reflect.InvocationTargetException wrapped ? wrapped.getCause() : throwable);
                         return null;
                     }
                 }
@@ -794,7 +967,7 @@ public final class NativeProtocol {
 
     // Null when the server's chunk format is available, otherwise a short problem description.
     public static String chunkFormatProblem() {
-        return ChunkFormat.get() == null ? "the server's chunk classes (LevelChunkSection / PalettedContainer) could not be found" : null;
+        return ChunkFormat.get() == null ? "the server's chunk classes (LevelChunkSection / PalettedContainer) could not be set up: " + ChunkFormat.failure : null;
     }
 
     // Whether sections need the engine's PalettedContainerFactory.
@@ -819,33 +992,33 @@ public final class NativeProtocol {
     // Checks that block-update packets and their per-player copy paths exist on this server.
     public static String blockUpdateFormatProblem() {
         try {
-            Class<?> packet = Class.forName("net.minecraft.network.protocol.game.ClientboundSectionBlocksUpdatePacket");
-            packet.getDeclaredField("sectionPos");
-            if (packet.getDeclaredField("positions").getType() != short[].class) {
+            Class<?> packet = Mappings.forName("net.minecraft.network.protocol.game.ClientboundSectionBlocksUpdatePacket");
+            Mappings.declaredField(packet, "sectionPos");
+            if (Mappings.declaredField(packet, "positions").getType() != short[].class) {
                 return "the section block-update packet no longer uses a short[] position array";
             }
-            Class<?> states = packet.getDeclaredField("states").getType();
+            Class<?> states = Mappings.declaredField(packet, "states").getType();
             if (!states.isArray() || states.getComponentType().isPrimitive()) {
                 return "the section block-update packet no longer uses an object state array";
             }
-            Class<?> sectionPos = Class.forName("net.minecraft.core.SectionPos");
-            sectionPos.getMethod("minBlockX");
-            sectionPos.getMethod("minBlockY");
-            sectionPos.getMethod("minBlockZ");
+            Class<?> sectionPos = Mappings.forName("net.minecraft.core.SectionPos");
+            Mappings.method(sectionPos, "minBlockX");
+            Mappings.method(sectionPos, "minBlockY");
+            Mappings.method(sectionPos, "minBlockZ");
 
-            Class<?> mapInterface = Class.forName("it.unimi.dsi.fastutil.shorts.Short2ObjectMap");
-            packet.getConstructor(sectionPos, mapInterface);
-            Class<?> mapClass = Class.forName("it.unimi.dsi.fastutil.shorts.Short2ObjectOpenHashMap");
+            Class<?> mapInterface = Mappings.forName("it.unimi.dsi.fastutil.shorts.Short2ObjectMap");
+            sectionUpdateConstructor(packet, sectionPos, mapInterface);
+            Class<?> mapClass = Mappings.forName("it.unimi.dsi.fastutil.shorts.Short2ObjectOpenHashMap");
             mapClass.getConstructor(short[].class, Object[].class);
-            mapClass.getMethod("put", short.class, Object.class);
+            Mappings.method(mapClass, "put", short.class, Object.class);
 
-            Class<?> blockUpdate = Class.forName("net.minecraft.network.protocol.game.ClientboundBlockUpdatePacket");
-            blockUpdate.getDeclaredField("pos");
-            blockUpdate.getConstructor(Class.forName("net.minecraft.core.BlockPos"), Class.forName("net.minecraft.world.level.block.state.BlockState"));
+            Class<?> blockUpdate = Mappings.forName("net.minecraft.network.protocol.game.ClientboundBlockUpdatePacket");
+            Mappings.declaredField(blockUpdate, "pos");
+            blockUpdate.getConstructor(Mappings.forName("net.minecraft.core.BlockPos"), Mappings.forName("net.minecraft.world.level.block.state.BlockState"));
             try {
-                Class<?> transientBlock = Class.forName("net.minecraft.network.protocol.game.ClientboundAddTransientBlockPacket");
-                transientBlock.getDeclaredField("pos");
-                transientBlock.getConstructor(Class.forName("net.minecraft.core.BlockPos"), Class.forName("net.minecraft.world.level.block.state.BlockState"));
+                Class<?> transientBlock = Mappings.forName("net.minecraft.network.protocol.game.ClientboundAddTransientBlockPacket");
+                Mappings.declaredField(transientBlock, "pos");
+                transientBlock.getConstructor(Mappings.forName("net.minecraft.core.BlockPos"), Mappings.forName("net.minecraft.world.level.block.state.BlockState"));
             } catch (ClassNotFoundException ignored) {
                 // Older versions do not have this packet.
             }
@@ -859,19 +1032,19 @@ public final class NativeProtocol {
 
     public static String entitySpawnSupportProblem() {
         try {
-            Class<?> add = Class.forName("net.minecraft.network.protocol.game.ClientboundAddEntityPacket");
-            add.getMethod("getX");
-            add.getMethod("getY");
-            add.getMethod("getZ");
-            Class<?> type = add.getMethod("getType").getReturnType();
-            type.getMethod("getBaseClass");
-            type.getMethod("getWidth");
-            type.getMethod("getHeight");
-            Class<?> remove = Class.forName("net.minecraft.network.protocol.game.ClientboundRemoveEntitiesPacket");
+            Class<?> add = Mappings.forName("net.minecraft.network.protocol.game.ClientboundAddEntityPacket");
+            Mappings.method(add, "getX");
+            Mappings.method(add, "getY");
+            Mappings.method(add, "getZ");
+            Class<?> type = Mappings.method(add, "getType").getReturnType();
+            Mappings.method(type, "getBaseClass");
+            Mappings.method(type, "getWidth");
+            Mappings.method(type, "getHeight");
+            Class<?> remove = Mappings.forName("net.minecraft.network.protocol.game.ClientboundRemoveEntitiesPacket");
             Method ids = null;
             for (String name : new String[]{"getEntityIds", "entityIds"}) {
                 try {
-                    ids = remove.getMethod(name);
+                    ids = Mappings.method(remove, name);
                     break;
                 } catch (NoSuchMethodException ignored) {
                     // Some versions expose a record accessor instead of the bean-style getter.
@@ -880,9 +1053,9 @@ public final class NativeProtocol {
             if (ids == null) {
                 return "the remove-entities packet has neither getEntityIds() nor entityIds()";
             }
-            ids.getReturnType().getMethod("toIntArray");
-            Class.forName("net.minecraft.world.entity.LivingEntity");
-            Class.forName("net.minecraft.world.entity.player.Player");
+            Mappings.method(ids.getReturnType(), "toIntArray");
+            Mappings.forName("net.minecraft.world.entity.LivingEntity");
+            Mappings.forName("net.minecraft.world.entity.player.Player");
             return null;
         } catch (Throwable throwable) {
             return "the entity spawn/remove packet shape could not be read (" + throwable + ")";
@@ -895,7 +1068,7 @@ public final class NativeProtocol {
         String[] packets = {"ClientboundSoundPacket", "ClientboundLevelParticlesPacket", "ClientboundExplodePacket", "ClientboundLevelEventPacket", "ClientboundBlockDestructionPacket", "ClientboundBlockEventPacket", "ClientboundBlockEntityDataPacket"};
         for (String name : packets) {
             try {
-                Class<?> packet = Class.forName("net.minecraft.network.protocol.game." + name);
+                Class<?> packet = Mappings.forName("net.minecraft.network.protocol.game." + name);
                 if (!hasReadablePosition(packet)) {
                     return "the " + name + " no longer exposes readable coordinates";
                 }
@@ -932,7 +1105,7 @@ public final class NativeProtocol {
 
     private static boolean hasNumberMethod(Class<?> owner, String name) {
         try {
-            return isNumber(owner.getMethod(name).getReturnType());
+            return isNumber(Mappings.method(owner, name).getReturnType());
         } catch (NoSuchMethodException exception) {
             return false;
         }
@@ -950,22 +1123,40 @@ public final class NativeProtocol {
         return type == byte.class || type == short.class || type == int.class || type == long.class || type == float.class || type == double.class || Number.class.isAssignableFrom(type);
     }
 
+    private static final String[] REMOVE_ID_ACCESSORS = {"getEntityIds", "entityIds"};
+
     // The entity ids of a remove-entities packet, using either accessor name.
     public static int[] removeEntityIds(Object packet) {
-        Object ids = null;
-        RuntimeException last = null;
-        for (String name : new String[]{"getEntityIds", "entityIds"}) {
+        Class<?> type = packet.getClass();
+        for (String name : REMOVE_ID_ACCESSORS) {
+            Method method = lookupZeroArgMethod(type, name);
+            if (method == NO_METHOD) {
+                continue;
+            }
+            Object ids;
             try {
-                ids = invoke(packet, name);
-                break;
-            } catch (RuntimeException exception) {
-                last = exception;
+                ids = method.invoke(packet, NO_ARGS);
+            } catch (ReflectiveOperationException exception) {
+                throw failure(exception);
+            }
+            if (ids != null) {
+                return (int[]) invoke(ids, "toIntArray");
             }
         }
-        if (ids == null) {
-            throw new IllegalStateException("No entity id accessor on " + packet.getClass().getName(), last);
+        throw new MissingMember("No entity id accessor on " + type.getName());
+    }
+
+    public static Object withField(Object packet, String name, Object value) {
+        try {
+            Object copy = shallowCopy(packet);
+            if (copy == null) {
+                return null;
+            }
+            set(copy, name, value);
+            return copy;
+        } catch (RuntimeException exception) {
+            return null;
         }
-        return (int[]) invoke(ids, "toIntArray");
     }
 
     // Blocks this viewer has already earned; they stay unmasked.
@@ -1052,8 +1243,8 @@ public final class NativeProtocol {
             for (int i = 0; i < size; i++) {
                 Object info = entities.get(i);
                 // Position is packed as section-relative X/Z plus absolute Y.
-                int packed = (int) get(info, "packedXZ");
-                int y = (int) get(info, "y");
+                int packed = getInt(info, "packedXZ");
+                int y = getInt(info, "y");
                 int x = (packed >> 4) & 15;
                 int z = packed & 15;
                 boolean hide = y < ceilings[x * 16 + z] && (visible == null || !visible.isVisible(baseX + x, y, baseZ + z));
@@ -1084,9 +1275,9 @@ public final class NativeProtocol {
                 return NO_COPIER;
             }
             try {
-                Class<?> factoryClass = Class.forName("sun.reflect.ReflectionFactory");
-                Object factory = factoryClass.getMethod("getReflectionFactory").invoke(null);
-                Constructor<?> constructor = (Constructor<?>) factoryClass.getMethod("newConstructorForSerialization", Class.class, Constructor.class).invoke(factory, type, Object.class.getDeclaredConstructor());
+                Class<?> factoryClass = Mappings.forName("sun.reflect.ReflectionFactory");
+                Object factory = Mappings.method(factoryClass, "getReflectionFactory").invoke(null);
+                Constructor<?> constructor = (Constructor<?>) Mappings.method(factoryClass, "newConstructorForSerialization", Class.class, Constructor.class).invoke(factory, type, Object.class.getDeclaredConstructor());
                 constructor.setAccessible(true);
                 List<Field> fields = new ArrayList<>();
                 for (Class<?> current = type; current != null && current != Object.class; current = current.getSuperclass()) {
@@ -1157,12 +1348,19 @@ public final class NativeProtocol {
         int[] maskTop = new int[256];
         int[] oreTop = new int[256];
         Object[] fakeByY = new Object[16];
+        int maskedTop = Integer.MIN_VALUE;
+        for (int index = 0; index < 256; index++) {
+            maskedTop = Math.max(maskedTop, oreCeilings == null ? ceilings[index] : Math.max(ceilings[index], oreCeilings[index]));
+        }
         try {
             for (int section = 0; section < sectionCount; section++) {
                 int baseY = minY + section * 16;
+                if (baseY >= maskedTop) {
+                    break;
+                }
                 Object chunkSection = format.newSection(factory);
                 int sectionStart = source.readerIndex();
-                format.sectionRead.invoke(chunkSection, in);
+                format.read(chunkSection, in);
                 int sectionEnd = source.readerIndex();
 
                 // Masked range of each column in this section.
@@ -1194,7 +1392,7 @@ public final class NativeProtocol {
                     for (int offset = 0; offset < 16; offset++) {
                         fakeByY[offset] = fakeStateFor.apply(baseY + offset);
                     }
-                    Object states = format.getStates.invoke(chunkSection);
+                    Object states = format.states(chunkSection);
                     // The single-value shortcut needs no earned blocks in this section.
                     if (fullyMasked && (visible == null || !anyVisible(visible, baseX, baseY, baseZ))) {
                         Object fake = fakeByY[0];
@@ -1202,18 +1400,18 @@ public final class NativeProtocol {
                             // The whole section is one fake block: encode a single-value container.
                             Object single = format.newSingleValueContainer(fake, format.strategyField.get(states));
                             set(chunkSection, "states", single);
-                            format.sectionRecalc.invoke(chunkSection);
+                            format.recalc(chunkSection);
                         } else {
                             maskBlocks(format, states, maskTop, oreTop, baseY, baseX, baseZ, fakeByY, visible, sensitiveState);
-                            format.sectionRecalc.invoke(chunkSection);
+                            format.recalc(chunkSection);
                         }
                     } else {
                         maskBlocks(format, states, maskTop, oreTop, baseY, baseX, baseZ, fakeByY, visible, sensitiveState);
-                        format.sectionRecalc.invoke(chunkSection);
+                        format.recalc(chunkSection);
                     }
                 }
                 if (anyMasked) {
-                    format.sectionWrite.invoke(chunkSection, out);
+                    format.write(chunkSection, out);
                 } else {
                     // Nothing in this section changes: copy the bytes the server wrote instead of re-encoding the same data.
                     target.writeBytes(source, sectionStart, sectionEnd - sectionStart);
