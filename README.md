@@ -1,4 +1,4 @@
-# Raytrace for Fabric
+# Raytrace (Fabric)
 
 The same packet-level anti-ESP / anti-Xray protection as the Paper plugin, as a Fabric server mod. **One jar runs on every
 Minecraft version from 1.18 to 26.x**.
