@@ -1,0 +1,22 @@
+# Read by NeoForge 20.6 and newer; 20.2 - 20.4 read META-INF/mods.toml instead. Both describe the same mod.
+modLoader="javafml"
+loaderVersion="[1,)"
+license="GPL-3.0"
+issueTrackerURL="https://github.com/mishakorzik/Raytrace/issues"
+
+[[mods]]
+modId="raytrace"
+version="${version}"
+displayName="Raytrace"
+authors="com.heonezen"
+description='''
+Packet-level anti-ESP and anti-Xray protection. Hides terrain, ores, entities and hidden activity from clients until a player can
+legitimately see it. Server side only: nothing is needed on the client.
+'''
+
+[[dependencies.raytrace]]
+modId="minecraft"
+type="required"
+versionRange="[1.20.2,)"
+ordering="NONE"
+side="SERVER"
