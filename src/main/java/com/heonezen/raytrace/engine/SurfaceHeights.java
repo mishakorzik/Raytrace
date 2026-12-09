@@ -411,8 +411,8 @@ public final class SurfaceHeights {
             GET_BUKKIT_MATERIAL = getMaterial;
             SURFACE_PREDICATE = surfacePredicate;
             OCEAN_FLOOR_PREDICATE = oceanFloorPredicate;
-            MethodHandle primedHandle = null;
-            MethodHandle heightHandle = null;
+            MethodHandle primedHandle;
+            MethodHandle heightHandle;
             MethodHandle fluidHandle = null;
             MethodHandle fluidEmptyHandle = null;
             MethodHandle occludeHandle = null;

@@ -1764,7 +1764,7 @@ public final class RaytraceEngine {
 
         int chunkX = Integer.MIN_VALUE;
         int chunkZ = Integer.MIN_VALUE;
-        int slot = -1;
+        int slot;
         Object chunk = null;
         int chunkTop = maskCeilingY;
         double t = 0.0;
@@ -2692,7 +2692,7 @@ public final class RaytraceEngine {
                 return hideEntityPacket(state, packet) && !isImportantSound(packet) ? null : packet;
             }
             case SOUND -> {
-                return hideSoundPacket(state, world, worldSettings, packet) ? null : packet;
+                return hideSoundPacket(state, world, packet) ? null : packet;
             }
             case BLOCK_ENTITY -> {
                 // Chests, signs and other block entities are separate packets; hiding the chunk section alone does not stop a late block-entity update.
@@ -3354,7 +3354,7 @@ public final class RaytraceEngine {
     }
 
     // Mutes only far-away sounds that are also behind solid blocks.
-    private boolean hideSoundPacket(PlayerState state, World world, WorldSettings worldSettings, Object packet) {
+    private boolean hideSoundPacket(PlayerState state, World world, Object packet) {
         if (!config.hideEffects()) {
             return false;
         }
@@ -4321,10 +4321,9 @@ public final class RaytraceEngine {
             boolean attached = entityId == vehicleId || containsEntityId(viewerPassengers, entityId) || state.isOwnProjectile(entityId);
             PlayerState.EntityCheck check = state.entityCheck(entityId);
             boolean shouldHide;
-            boolean terrainHidden = false;
+            boolean terrainHidden;
             if (!attached && check != null && isVerdictFresh(check, ex, ey, ez, snapshot, cellVersion, tick)) {
                 shouldHide = check.hidden;
-                terrainHidden = check.hiddenTerrain;
             } else if (attached) {
                 shouldHide = false;
                 if (check == null) {

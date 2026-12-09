@@ -42,8 +42,11 @@ public final class RaytracePlugin extends JavaPlugin {
 
         RaytraceAPI.setInstance(new RaytraceAPI(engine, config));
         engine.start();
-        // One line on every start, so the log always shows which build runs and what it protects.
-        getLogger().info("Raytrace " + getDescription().getVersion() + " (built " + buildStamp + ") enabled: " + config.summary() + ".");
+        // A few lines on every start, so the log always shows which build runs and what it protects.
+        getLogger().info("Raytrace " + getDescription().getVersion() + " enabled (built " + buildStamp + ")");
+        getLogger().info("  Worlds: " + worldNames(config.protectedWorlds()));
+        getLogger().info("  Cell size: blocks " + config.blockGrid().size() + ", entities " + config.entityGrid().size());
+        getLogger().info("  Permissions: raytrace.admin (operators by default), raytrace.bypass (nobody by default)");
 
         SelfCheckReport report = new SelfCheckReport(5);
         // What this server's internals allow: each problem is a warning of its own, each working part one passed check.
@@ -59,6 +62,21 @@ public final class RaytracePlugin extends JavaPlugin {
     }
 
     // Collects the start-up checks, which finish on different threads, into one line; every failure is a warning with its reason.
+    // "minecraft:overworld, minecraft:the_nether" reads better in a log line as "overworld, the_nether".
+    private static String worldNames(List<String> worlds) {
+        if (worlds.isEmpty()) {
+            return "none - nothing is protected";
+        }
+        StringBuilder line = new StringBuilder();
+        for (String world : worlds) {
+            if (line.length() > 0) {
+                line.append(", ");
+            }
+            line.append(world.startsWith("minecraft:") ? world.substring("minecraft:".length()) : world);
+        }
+        return line.toString();
+    }
+
     private final class SelfCheckReport {
         private int groupsLeft;
         private int passed;

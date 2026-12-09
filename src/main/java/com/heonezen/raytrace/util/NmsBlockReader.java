@@ -282,7 +282,7 @@ public final class NmsBlockReader {
         static final Constructor<?> POSITION;
 
         static {
-            MethodHandle hasBlockEntity = null;
+            MethodHandle hasBlockEntity;
             MethodHandle blockEntities = null;
             Constructor<?> position = null;
             try {
