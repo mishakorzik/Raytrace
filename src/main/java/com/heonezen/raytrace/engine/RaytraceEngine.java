@@ -564,7 +564,7 @@ public final class RaytraceEngine {
         Object vehicle = Game.vehicle(player);
         state.setVehicleId(vehicle == null ? -1 : Game.entityId(vehicle));
         state.setViewerId(Game.entityId(player));
-        refreshBypass(player, state, world);
+        refreshBypass(player, state);
 
         WorldSettings worldSettings = config.worldSettings(world);
         if (!worldSettings.enabled() || state.bypassed()) {
@@ -593,7 +593,7 @@ public final class RaytraceEngine {
     }
 
     // Spectators are exempt; the permission is looked up only every couple of seconds.
-    private void refreshBypass(Object player, PlayerState state, GameWorld world) {
+    private void refreshBypass(Object player, PlayerState state) {
         boolean was = state.bypassed();
         state.setSpectator(Game.isSpectator(player));
         if (state.shouldRefreshPermission(PERMISSION_INTERVAL_TICKS)) {
@@ -605,7 +605,7 @@ public final class RaytraceEngine {
                 revealHiddenEntities(player, state);
             } else {
                 state.clearVisibleCells();
-                state.knowUnmaskedChunks(BlockRay.floor(state.eyeX()) >> 4, BlockRay.floor(state.eyeZ()) >> 4, effectiveScanRadius(player, world), config.blockGrid().size());
+                state.knowUnmaskedChunks(BlockRay.floor(state.eyeX()) >> 4, BlockRay.floor(state.eyeZ()) >> 4, effectiveScanRadius(player), config.blockGrid().size());
             }
         }
     }
@@ -734,7 +734,7 @@ public final class RaytraceEngine {
             double ex = eye.x;
             double ey = eye.y;
             double ez = eye.z;
-            int focusDistance = effectiveScanRadius(player, world) * 16;
+            int focusDistance = effectiveScanRadius(player) * 16;
             for (int[] offset : FOCUS_RAY_OFFSETS) {
                 double yaw = Math.toRadians(eye.yaw) + Math.toRadians(offset[0]);
                 double pitch = Math.toRadians(eye.pitch) + Math.toRadians(offset[1]);
@@ -798,7 +798,7 @@ public final class RaytraceEngine {
     }
 
     private void runTerrainScan(Object player, PlayerState state, WorldSettings worldSettings, GameWorld world, Eye eye, GridSettings.BlockGrid scanSettings, long budgetNanos) {
-        int scanRadiusChunks = effectiveScanRadius(player, world);
+        int scanRadiusChunks = effectiveScanRadius(player);
         int centerChunkX = eye.blockX() >> 4;
         int centerChunkZ = eye.blockZ() >> 4;
 
@@ -1432,7 +1432,7 @@ public final class RaytraceEngine {
     }
 
     // Server and client view distance (whichever is smaller), plus grids.blocks.extra-view-chunks, clamped to ABSOLUTE_MAX_RADIUS_CHUNKS.
-    private int effectiveScanRadius(Object player, GameWorld world) {
+    private int effectiveScanRadius(Object player) {
         int radius = viewRadius(player) + config.blockGrid().extraViewChunks();
         return Math.max(2, Math.min(radius, ABSOLUTE_MAX_RADIUS_CHUNKS));
     }
@@ -1763,7 +1763,7 @@ public final class RaytraceEngine {
 
         int chunkX = Integer.MIN_VALUE;
         int chunkZ = Integer.MIN_VALUE;
-        int slot = -1;
+        int slot;
         Object chunk = null;
         int chunkTop = maskCeilingY;
         double t = 0.0;
@@ -2645,7 +2645,7 @@ public final class RaytraceEngine {
                 return hideEntityPacket(state, packet) && !isImportantSound(packet) ? null : packet;
             }
             case SOUND -> {
-                return hideSoundPacket(state, world, worldSettings, packet) ? null : packet;
+                return hideSoundPacket(state, world, packet) ? null : packet;
             }
             case BLOCK_ENTITY -> {
                 // Chests, signs and other block entities are separate packets; hiding the chunk section alone does not stop a late block-entity update.
@@ -3203,7 +3203,7 @@ public final class RaytraceEngine {
     }
 
     // Mutes only far-away sounds that are also behind solid blocks.
-    private boolean hideSoundPacket(PlayerState state, GameWorld world, WorldSettings worldSettings, Object packet) {
+    private boolean hideSoundPacket(PlayerState state, GameWorld world, Object packet) {
         if (!config.hideEffects()) {
             return false;
         }
@@ -3559,10 +3559,6 @@ public final class RaytraceEngine {
             return flat;
         }
         return Math.min(flat, entry.oreCeilings()[((x & 15) << 4) | (z & 15)]);
-    }
-
-    private int hardCeiling(GameWorld world, WorldSettings worldSettings, int x, int z) {
-        return hardCeiling(world, worldSettings, pointEntry(world, worldSettings, x >> 4, z >> 4), x, z);
     }
 
     // The masking ceiling for one column, with the soil buffer applied.
@@ -4157,10 +4153,9 @@ public final class RaytraceEngine {
             boolean attached = entityId == vehicleId || containsEntityId(viewerPassengers, entityId) || state.isOwnProjectile(entityId);
             PlayerState.EntityCheck check = state.entityCheck(entityId);
             boolean shouldHide;
-            boolean terrainHidden = false;
+            boolean terrainHidden;
             if (!attached && check != null && isVerdictFresh(check, ex, ey, ez, snapshot, cellVersion, tick)) {
                 shouldHide = check.hidden;
-                terrainHidden = check.hiddenTerrain;
             } else if (attached) {
                 shouldHide = false;
                 if (check == null) {

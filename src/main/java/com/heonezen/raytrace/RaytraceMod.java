@@ -55,6 +55,8 @@ public final class RaytraceMod implements DedicatedServerModInitializer {
     private volatile RaytraceEngine engine;
     // Fabric API events that could not be registered: each is a self-check failure.
     private final List<String> eventProblems = new ArrayList<>();
+    // Made once: a lambda written at the call site would be a new object on every tick.
+    private final Placements.Reveal reveal = this::revealIfMasked;
 
     @Override
     public void onInitializeServer() {
@@ -179,8 +181,11 @@ public final class RaytraceMod implements DedicatedServerModInitializer {
         engine = created;
         RaytraceAPI.setInstance(new RaytraceAPI(created, loaded));
         created.start();
-        // One line on every start, so the log always shows which build runs and what it protects.
-        Log.info("Raytrace " + modVersion() + " (built " + buildStamp() + ") enabled on Minecraft " + Mappings.gameVersion() + " (" + (Mappings.active() ? "intermediary names" : "Mojang names") + "): " + loaded.summary() + ". Permissions: " + Permissions.describe() + ".");
+        // A few lines on every start, so the log always shows which build runs and what it protects.
+        Log.info("Raytrace " + modVersion() + " enabled on Minecraft " + Mappings.gameVersion() + " (" + (Mappings.active() ? "intermediary names" : "Mojang names") + ", built " + buildStamp() + ")");
+        Log.info("  Worlds: " + worldNames(loaded.protectedWorlds()));
+        Log.info("  Cell size: blocks " + loaded.blockGrid().size() + ", entities " + loaded.entityGrid().size());
+        Log.info("  Permissions: " + Permissions.describe());
 
         SelfCheckReport report = new SelfCheckReport(5);
         // What this server's internals allow: each problem is a warning of its own, each working part one passed check.
@@ -206,6 +211,21 @@ public final class RaytraceMod implements DedicatedServerModInitializer {
         }
         report.groupDone();
         runSelfTestLater(report);
+    }
+
+    // "minecraft:overworld, minecraft:the_nether" reads better in a log line as "overworld, the_nether".
+    private static String worldNames(List<String> worlds) {
+        if (worlds.isEmpty()) {
+            return "none - nothing is protected";
+        }
+        StringBuilder line = new StringBuilder();
+        for (String world : worlds) {
+            if (line.length() > 0) {
+                line.append(", ");
+            }
+            line.append(world.startsWith("minecraft:") ? world.substring("minecraft:".length()) : world);
+        }
+        return line.toString();
     }
 
     private static String firstProblem(String... problems) {
@@ -235,7 +255,7 @@ public final class RaytraceMod implements DedicatedServerModInitializer {
             return;
         }
         // Blocks placed by the packets handled since the last tick: shown to their placer before this tick sends the changes out.
-        Placements.drain((player, x, y, z) -> revealIfMasked(player, x, y, z));
+        Placements.drain(reveal);
         current.tickAll();
     }
 

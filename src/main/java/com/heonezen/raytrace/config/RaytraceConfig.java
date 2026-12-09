@@ -12,7 +12,8 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
-import java.util.HashMap;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -141,7 +142,8 @@ public final class RaytraceConfig {
 
         YamlSection parsedGridsSection = config.getSection("grids");
         this.gridsSection = parsedGridsSection == null ? null : YamlSection.of(parsedGridsSection.asMap());
-        this.worlds = Map.copyOf(parsedWorlds);
+        // Insertion order kept: the start-up log lists the worlds in the order the file does.
+        this.worlds = Collections.unmodifiableMap(new LinkedHashMap<>(parsedWorlds));
         this.hideEffects = parsedHideEffects;
         this.hideLocatorPositions = parsedHideLocator;
         this.farSoundDistance = parsedFarSoundDistance;
@@ -181,7 +183,7 @@ public final class RaytraceConfig {
     }
 
     private Map<String, WorldSettings> parseWorlds(YamlSection config) {
-        Map<String, WorldSettings> result = new HashMap<>();
+        Map<String, WorldSettings> result = new LinkedHashMap<>();
         YamlSection worldsSection = config.getSection("worlds");
         if (worldsSection == null || worldsSection.getKeys().isEmpty()) {
             Log.warning("config.yml has no worlds listed under 'worlds'; Raytrace protects no world.");
@@ -422,15 +424,14 @@ public final class RaytraceConfig {
         return grids.entities();
     }
 
-    // One short line for the start-up log: the protected worlds and the grid sizes.
-    public String summary() {
-        StringBuilder names = new StringBuilder();
+    // The worlds the protection is on for, by the names the file lists them under, in that order.
+    public List<String> protectedWorlds() {
+        List<String> names = new ArrayList<>();
         for (Map.Entry<String, WorldSettings> entry : worlds.entrySet()) {
             if (entry.getValue().enabled()) {
-                names.append(names.length() == 0 ? "" : ", ").append(entry.getKey());
+                names.add(entry.getKey());
             }
         }
-        GridSettings settings = grids;
-        return "protecting " + (names.length() == 0 ? "no world" : names) + "; block cells " + settings.blocks().size() + ", entity cells " + settings.entities().size();
+        return names;
     }
 }

@@ -15,10 +15,13 @@ and every start-up self-check.
 - Java: whatever the server itself needs (17 for 1.18 – 1.20.4, 21 for 1.20.5 – 1.21.11, 25 for 26.x).
 - Put `Raytrace-Fabric-<version>.jar` into `mods/`. It is a server-side mod: players need nothing.
 
-On start the console shows one line with the version and what is protected, and a few seconds later the self-check summary:
+On start the console shows a few lines with the version and what is protected, and a few seconds later the self-check summary:
 
 ```
-Raytrace 1.0.4 (built ...) enabled on Minecraft 1.21.11 (intermediary names): protecting minecraft:overworld, ...
+Raytrace 1.0.5 enabled on Minecraft 1.21.11 (intermediary names, built 2026-12-09 14:37)
+  Worlds: overworld, the_nether, the_end
+  Cell size: blocks 8, entities 4
+  Permissions: operator level 2 (install a permissions mod such as LuckPerms to use raytrace.admin / raytrace.bypass)
 Raytrace self-checks passed (156).
 ```
 

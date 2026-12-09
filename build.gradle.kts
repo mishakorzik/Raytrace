@@ -8,7 +8,7 @@ plugins {
 }
 
 group = "com.heonezen"
-version = "1.0.4"
+version = "1.0.5"
 
 // One jar for Minecraft 1.18 - 26.x: compiled for Java 17 (what 1.18 - 1.20.4 run on, see options.release below) and against no
 // Minecraft version at all. Every game class is reached by name at runtime, so nothing here depends on one game version.

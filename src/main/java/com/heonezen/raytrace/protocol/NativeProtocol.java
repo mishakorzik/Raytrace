@@ -825,7 +825,7 @@ public final class NativeProtocol {
             getHandle = directGet;
             getAndSetHandle = directGetAndSet;
             // The per-section calls, as handles too: Method.invoke builds an argument array on every call.
-            MethodHandle read = null;
+            MethodHandle read;
             MethodHandle write = null;
             MethodHandle recalc = null;
             MethodHandle states = null;
