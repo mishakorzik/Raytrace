@@ -1,7 +1,6 @@
 # Raytrace (Paper / Folia)
 
-Raytrace is a self-contained packet-level anti-ESP and anti-freecam plugin for **Paper, Folia and Canvas, Minecraft 1.18 - 1.21.x /
-26.x**. It does not add blocks, commands for players, or dependencies; it rewrites the packets already sent to each client.
+Raytrace is a self-contained packet-level anti-ESP and anti-freecam plugin for **Paper, Folia and Canvas, Minecraft 1.18 - 26.x**. It does not add blocks, commands for players, or dependencies; it rewrites the packets already sent to each client.
 
 ## What it does
 
