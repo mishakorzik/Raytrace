@@ -1,6 +1,6 @@
 # Raytrace (NeoForge)
 
-Raytrace is a self-contained packet-level anti-ESP and anti-Xray mod for **NeoForge servers, Minecraft 1.20.2 - 26.4**. One jar for
+Raytrace is a self-contained packet-level anti-ESP and anti-Xray mod for **NeoForge servers, Minecraft 1.20.2 - 26.x**. One jar for
 every version. It does not add blocks, commands for players, or dependencies; it rewrites the packets already sent to each client.
 
 ## What it does
