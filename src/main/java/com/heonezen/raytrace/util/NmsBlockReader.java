@@ -56,8 +56,10 @@ public final class NmsBlockReader {
     private static final ConcurrentHashMap<Object, Boolean> SENSITIVE_STATES = new ConcurrentHashMap<>();
     // The same goes for their Bukkit material: the reflective call is paid once per state.
     private static final ConcurrentHashMap<Object, Material> MATERIALS = new ConcurrentHashMap<>();
-    // Per block state: its boxes (double[]), a VoxelShape, or Boolean.FALSE when the shape never matters.
+    // Per block state: its boxes (double[]), a VoxelShape, SEE_THROUGH, or Boolean.FALSE when the shape never matters.
     private static final ConcurrentHashMap<Object, Object> SHAPE_CACHE = new ConcurrentHashMap<>();
+    // The cache's answer for a block the client draws see-through (glass panes, bars): it never blocks a sight line.
+    private static final Object SEE_THROUGH = new Object();
 
     static {
         MethodHandle chunkSource = null;
@@ -276,6 +278,62 @@ public final class NmsBlockReader {
         }
     }
 
+    // The game's light update, built from a level's light engine as the server builds it.
+    private static final class LightUpdates {
+        static final Constructor<?> CHUNK_POS;
+        static final Constructor<?> PACKET;
+        // Before 1.20 the constructor takes a trailing "trust edges" flag.
+        static final boolean TRUST_EDGES;
+
+        static {
+            Constructor<?> chunkPos = null;
+            Constructor<?> packet = null;
+            try {
+                Class<?> positionClass = Mappings.forName("net.minecraft.world.level.ChunkPos");
+                Class<?> packetClass = Mappings.forName("net.minecraft.network.protocol.game.ClientboundLightUpdatePacket");
+                Class<?> engineClass = Mappings.forName("net.minecraft.world.level.lighting.LevelLightEngine");
+                chunkPos = positionClass.getConstructor(int.class, int.class);
+                try {
+                    packet = packetClass.getConstructor(positionClass, engineClass, java.util.BitSet.class, java.util.BitSet.class);
+                } catch (NoSuchMethodException older) {
+                    packet = packetClass.getConstructor(positionClass, engineClass, java.util.BitSet.class, java.util.BitSet.class, boolean.class);
+                }
+            } catch (Throwable ignored) {
+                // reported by lightUpdateProblem
+            }
+            CHUNK_POS = chunkPos;
+            PACKET = packet;
+            TRUST_EDGES = packet != null && packet.getParameterCount() == 5;
+        }
+    }
+
+    // Why light updates cannot be built, or null.
+    public static String lightUpdateProblem() {
+        if (LightUpdates.CHUNK_POS == null) {
+            return "the ChunkPos(int, int) constructor was not found";
+        }
+        return LightUpdates.PACKET == null ? "the ClientboundLightUpdatePacket(ChunkPos, LevelLightEngine, BitSet, BitSet) constructor was not found" : null;
+    }
+
+    // The game's light update for some light sections of a loaded chunk (bit i is light section i, the lowest one lying below the
+    // world), both layers, as the server has them now; null when it cannot be built. On the thread that owns the chunk.
+    public static Object lightUpdatePacket(World world, int chunkX, int chunkZ, java.util.BitSet sections) {
+        if (LightUpdates.PACKET == null || LightUpdates.CHUNK_POS == null) {
+            return null;
+        }
+        Object level = levelOf(world);
+        Object engine = level == null ? null : com.heonezen.raytrace.protocol.NativeProtocol.invokeIfPresent(level, "getLightEngine");
+        if (engine == null) {
+            return null;
+        }
+        try {
+            Object position = LightUpdates.CHUNK_POS.newInstance(chunkX, chunkZ);
+            return LightUpdates.TRUST_EDGES ? LightUpdates.PACKET.newInstance(position, engine, sections, sections, Boolean.TRUE) : LightUpdates.PACKET.newInstance(position, engine, sections, sections);
+        } catch (Throwable throwable) {
+            return null;
+        }
+    }
+
     private static final class BlockEntities {
         static final MethodHandle HAS_BLOCK_ENTITY;
         static final MethodHandle BLOCK_ENTITIES;
@@ -447,6 +505,14 @@ public final class NmsBlockReader {
         return SENSITIVE_NAMES.contains(name);
     }
 
+    // Glass panes of every colour ("GLASS_PANE", "RED_STAINED_GLASS_PANE") and bars ("IRON_BARS", "WAXED_COPPER_BARS"): the client
+    // draws them see-through. Doors and trapdoors are partial blocks too, but drawn solid, so they keep hiding what is behind them.
+    // The same rule as the mods' BlockStates.isSeeThroughName.
+    public static boolean isSeeThrough(Material material) {
+        String name = material.name();
+        return name.endsWith("_PANE") || name.endsWith("_BARS");
+    }
+
     // By name: trial spawners, vaults, decorated pots and suspicious blocks do not exist on every version.
     private static final java.util.Set<String> SENSITIVE_NAMES = java.util.Set.of("ANCIENT_DEBRIS", "CHEST", "TRAPPED_CHEST", "BARREL", "ENDER_CHEST", "HOPPER", "DISPENSER", "DROPPER", "FURNACE", "BLAST_FURNACE", "SMOKER", "BREWING_STAND", "BEACON", "ENCHANTING_TABLE", "SPAWNER", "TRIAL_SPAWNER", "VAULT", "DECORATED_POT", "SUSPICIOUS_SAND", "SUSPICIOUS_GRAVEL", "DRAGON_EGG", "RAW_IRON_BLOCK", "RAW_COPPER_BLOCK", "RAW_GOLD_BLOCK");
     // Whether a block state occludes sight.
@@ -482,19 +548,23 @@ public final class NmsBlockReader {
             // Air, the commonest answer by far: no occlusion or shape lookup.
             return false;
         }
-        boolean base = occludes(state);
         if (!SHAPES_AVAILABLE) {
-            return base;
+            return occludes(state);
         }
         Object shape = SHAPE_CACHE.get(state);
         if (shape == null) {
-            shape = resolveShape(chunk, state, worldX, worldY, worldZ);
-            SHAPE_CACHE.putIfAbsent(state, shape);
-            shape = SHAPE_CACHE.get(state);
+            // Never null: resolveShape answers Boolean.FALSE when the shape does not matter or cannot be read.
+            Object resolved = resolveShape(chunk, state, worldX, worldY, worldZ);
+            Object raced = SHAPE_CACHE.putIfAbsent(state, resolved);
+            shape = raced != null ? raced : resolved;
         }
-        if (shape == null || Boolean.FALSE.equals(shape)) {
+        if (shape == SEE_THROUGH) {
+            // A glass pane or bars: the client draws it see-through, so it hides nothing.
+            return false;
+        }
+        if (Boolean.FALSE.equals(shape)) {
             // Full cube (already covered by canOcclude()), empty, transparent, or shape lookup failed: keep the coarse verdict.
-            return base;
+            return occludes(state);
         }
         if (shape instanceof double[] boxes) {
             return segmentHitsBoxes(boxes, worldX, worldY, worldZ, ex, ey, ez, tx, ty, tz);
@@ -504,17 +574,21 @@ public final class NmsBlockReader {
             Object end = VEC3_CTOR.newInstance(tx, ty, tz);
             Object pos = BLOCK_POS_CTOR.newInstance(worldX, worldY, worldZ);
             Object hit = SHAPE_CLIP.invoke(shape, start, end, pos);
-            // Old versions return Optional ; 26.x returns a nullable BlockHitResult.
+            // Old versions return Optional; 26.x returns a nullable BlockHitResult.
             if (hit instanceof Optional) {
                 return ((Optional<?>) hit).isPresent();
             }
             return hit != null;
         } catch (Throwable throwable) {
-            return base;
+            return occludes(state);
         }
     }
 
     private static Object resolveShape(Object chunk, Object state, int worldX, int worldY, int worldZ) {
+        Material material = materialOf(state);
+        if (material != null && isSeeThrough(material)) {
+            return SEE_THROUGH;
+        }
         try {
             Object pos = BLOCK_POS_CTOR.newInstance(worldX, worldY, worldZ);
             Object shape = GET_SHAPE.invoke(state, chunk, pos);

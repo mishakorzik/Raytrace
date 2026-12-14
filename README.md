@@ -1,13 +1,14 @@
 # Raytrace (Paper / Folia)
 
-Raytrace is a self-contained packet-level anti-ESP and anti-freecam plugin for **Paper, Folia and Canvas, Minecraft 1.18 - 26.x**. It does not add blocks, commands for players, or dependencies; it rewrites the packets already sent to each client.
+Raytrace is a self-contained packet-level anti-ESP and anti-Xray plugin for **Paper, Folia and Canvas, Minecraft 1.18+**. It
+does not add blocks, commands for players, or dependencies; it rewrites the packets already sent to each client.
 
 ## What it does
 
 - **Terrain masking.** Blocks below the real surface are replaced in chunk packets with configured fake blocks (stone, deepslate,
   netherrack, end stone). A player earns cells by looking at them: a small ray pattern traces what they can legitimately see and
-  sends the real blocks back for those cells only. The natural surface layer stays real, so beaches, oceans, ice, trees and cave
-  entrances do not turn into a flat stone world. Ores, chests, spawners and other valuable blocks inside that visual surface buffer
+  sends the real blocks back for those cells only. The natural surface layer stays real, so beaches, oceans, ice, trees, cave
+  entrances and what stands in a cage of bars (the End's crystals) do not turn into a flat stone world. Ores, chests, spawners and other valuable blocks inside that visual surface buffer
   are still masked until earned.
 - **Entity hiding.** Mobs, players, minecarts (including chest, hopper, furnace and TNT minecarts), boats, item frames, paintings,
   armor stands and dropped items are hidden when every sampled ray from the eye to their silhouette is blocked by a wall or by
@@ -19,6 +20,9 @@ Raytrace is a self-contained packet-level anti-ESP and anti-freecam plugin for *
 - **Effects and sounds.** Particles, block animations and distant sounds whose origin is hidden are dropped. Important sounds
   (explosions, ender dragon, wither, end crystal, portals) are always allowed, and explosions keep their knockback. Hidden chests
   and other block entities have their block-entity data suppressed as well.
+- **Light.** The light of every block the viewer sees as fake is zeroed in the chunk packet and in light updates, so a lit cave or
+  a lava lake behind fake stone does not show up as a bright spot. Terrain that turns real gets its real light with it. The packets
+  are built per player, so nobody else's light changes.
 - **Cross-version packet access.** Server internals are accessed reflectively. A missing lookup disables only that feature instead
   of breaking the connection or the protection.
 
@@ -26,8 +30,8 @@ Raytrace is a self-contained packet-level anti-ESP and anti-freecam plugin for *
 
 | Server | Versions |
 | --- | --- |
-| Paper and its forks | 1.18 - 1.21.x, 26.x |
-| Folia, Canvas | 1.18 - 1.21.x, 26.x, with region schedulers |
+| Paper and its forks | 1.18+ |
+| Folia, Canvas | 1.18+, with region schedulers |
 
 ## Install
 
@@ -38,7 +42,7 @@ Raytrace is a self-contained packet-level anti-ESP and anti-freecam plugin for *
 On start the console shows a few lines with the version and what is protected, and a few seconds later the self-check summary:
 
 ```
-[Raytrace] Raytrace 1.0.5 enabled (built 2026-12-09T14:37:56Z)
+[Raytrace] Raytrace 1.0.6 enabled (built 2026-12-10 20:49)
 [Raytrace]   Worlds: world, world_nether, world_the_end
 [Raytrace]   Cell size: blocks 8, entities 4
 [Raytrace]   Permissions: raytrace.admin (operators by default), raytrace.bypass (nobody by default)
@@ -116,9 +120,9 @@ running, `isAvailable()` says whether it is there.
 ```java
 RaytraceAPI api = RaytraceAPI.get();
 if (api != null && api.isWorldProtected(world)) {
-    boolean hidden = api.isBlockHidden(player, x, y, z);   // is this block fake for this viewer right now?
-    boolean unseen = api.isEntityHidden(player, entity);   // is this entity withheld from this viewer?
-    api.forceRevealBlock(player, x, y, z);                 // that player's thread only
+    boolean hidden = api.isBlockHidden(player, x, y, z);  // is this block fake for this viewer right now?
+    boolean unseen = api.isEntityHidden(player, entity);  // is this entity withheld from this viewer?
+    api.forceRevealBlock(player, x, y, z);                // any thread: runs on the player's thread
 }
 ```
 
@@ -127,12 +131,12 @@ if (api != null && api.isWorldProtected(world)) {
 | `isAvailable()`, `get()` | whether Raytrace is running, and the instance |
 | `isBypassed(player)` | spectator, or `raytrace.bypass` (re-read every 2 s) |
 | `isBlockVisible` / `isBlockHidden` | whether that block is real or fake for this viewer |
-| `isEntityVisible` / `isEntityHidden` | whether that entity is currently sent to this viewer |
+| `isEntityVisible` / `isEntityHidden` | whether Raytrace withholds that entity from this viewer |
 | `isWorldProtected(world)` | whether the protection is on in that world |
-| `forceRevealBlock(player, x, y, z)` | reveal that cell to this viewer now (that player's thread) |
-| `resetPlayer(player)` | re-evaluate everything for this viewer, as on a teleport (that player's thread) |
+| `forceRevealBlock(player, x, y, z)` | reveal that cell to this viewer (at once on that player's thread, handed to it from any other) |
+| `resetPlayer(player)` | re-evaluate everything for this viewer, as on a teleport (on that player's thread, like `forceRevealBlock`) |
 
-Reads are thread-safe.
+Every method may be called from any thread: the reads answer at once, and the two writes run on the player's thread.
 
 To use it, add `depend: [Raytrace]` to your `plugin.yml` and put the Raytrace jar on your compile classpath as `provided`. The
 `depend` is what makes the server put both plugins in one class loader group, so `RaytraceAPI` resolves to Raytrace's own class and
@@ -153,7 +157,7 @@ correct collision and does not see fake blocks where it has line of sight.
 
 ## How one jar fits every version
 
-The plugin is compiled against the Paper API of 1.20.4 and reaches everything newer reflectively, so one jar covers 1.18 - 26.x:
+The plugin is compiled against the Paper API of 1.20.4 and reaches everything newer reflectively, so one jar covers 1.18+:
 
 - On 1.20.4 and older the server runs on Spigot names; the plugin reads the server's own `META-INF/mappings/reobf.tiny` at startup
   and translates. 1.20.5 and newer run on Mojang's names, so nothing is translated.
@@ -169,7 +173,7 @@ The plugin is compiled against the Paper API of 1.20.4 and reaches everything ne
 - Scans have a time budget per player (`max-scan-micros`) and a shared one for all players per tick and server thread
   (`max-scan-micros-per-tick`), for terrain and for entities alike; a scan that runs out resumes where it stopped. After a few
   refinement passes nothing runs while the player stands still.
-- Entity verdicts are reused while nothing moved; the entity list is filtered while it is collected; entity data is read through
+- Entity verdicts are reused while nothing moved and no block next to their sight line changed; the entity list is filtered while it is collected; entity data is read through
   method handles.
 - Revealed terrain is built from server block states, and blocks that already match the fake block are not sent. Cells are pruned
   per chunk column instead of by scanning every earned cell.
@@ -187,12 +191,19 @@ The plugin is compiled against the Paper API of 1.20.4 and reaches everything ne
 ```
 ./gradlew build  # the plugin: build/libs/Raytrace-<version>.jar, plus the unit tests
 python tools/servertest.py <workDir> build/libs/Raytrace-<version>.jar paper/1.20.4 folia/1.20.4 --parallel 2
+python tools/e2e/mobs.py [--join | --light | --view | --end] <serverDir> <minecraftVersion> <port> <java> -Xmx2G -jar server.jar
 ```
 
 The unit tests cover the config parser, the grid maths, the ray walk, the packet readers and the name translation, and need no
 server. `servertest.py` downloads the newest Paper or Folia build for each target, starts it with the Java that Minecraft version
 needs and reports Raytrace's self-checks: the summary plus every warning or error the plugin logged. A target is
 `<project>/<minecraft version>`.
+
+`tools/e2e/mobs.py` puts a real client (mineflayer) on a server `servertest.py --keep` left: mobs hidden behind walls that
+come and go, moved while hidden, rejoins, respawns and a sealed cave are compared with what the server has, `--join` checks that a
+player joining into loaded chunks gets neither the real terrain nor a hidden mob, `--light` that a lit cave and a dug-out
+shaft get their real light once they turn real, `--view` that every block in view of a dug-out chunk of natural terrain is real
+(a spectator bot, exempt from the mask, gives the truth), and `--end` that the End's caged crystals are shown as they are. The server must use port `<port>`.
 
 `JAVA17`, `JAVA21` and `JAVA25` point at the three JDKs if they are not on `PATH`. `--keep` leaves the server directories in place
 for a look at the logs, `--timeout` caps how long a server may take to stop, and `--parallel N` runs N servers at once.

@@ -263,8 +263,71 @@ class OpenAirFillTest {
         assertTrue(!state.hasAirFill(), "a duplicate offer was queued twice");
     }
 
-    // Whether any point of the cell (a 5 x 5 x 5 lattice, its faces a hair inside) is on a clear line from the eye.
+    // A floor (below y 40) under a ledge (y 40) that covers one floor cell except a single gap in its corner, with a notch in the floor
+    // right below the gap. From above the eye sees into the notch only through the gap - none of the fixed points of the face
+    // the floor cell shares with the ledge's cell. The fill must still turn that floor cell real; without the gap it must not.
+    private static boolean ledge(int x, int y, int z, boolean gap) {
+        if (gap && x == 0 && z == 7 && (y == 40 || y == 39)) {
+            return false;
+        }
+        return y < 40 || (y == 40 && x >= 0 && x < 8 && z >= 0 && z < 8);
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest(name = "gap {0}")
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+    void aCellSeenOnlyThroughAGapIsFilled(boolean gap) {
+        TestPlugins plugins = new TestPlugins();
+        YamlConfiguration configuration = new YamlConfiguration();
+        configuration.set("worlds.cavern.enabled", true);
+        configuration.set("grids.blocks.size", 8);
+        RaytraceConfig config = new RaytraceConfig(plugins.plugin, configuration);
+        RaytraceEngine engine = new RaytraceEngine(plugins.plugin, config);
+        World world = world();
+        WorldSettings settings = new WorldSettings(true, List.of(new LayerBand(256, Material.NETHERRACK)), true, true, 2);
+        long forever = System.nanoTime() + 3_600_000_000_000L;
+        for (int cx = -4; cx <= 4; cx++) {
+            for (int cz = -4; cz <= 4; cz++) {
+                engine.storePointEntry(world.getUID(), cx, cz, new RaytraceEngine.CeilingEntry(new int[256], new int[256], 255, forever, forever));
+            }
+        }
+        GridSettings.BlockGrid grid = config.blockGrid();
+        RaytraceEngine.TestTerrain terrain = (x, y, z) -> ledge(x, y, z, gap);
+        double ex = 4.5;
+        double ey = 60.5;
+        double ez = 4.5;
+        PlayerState state = new PlayerState();
+        state.updateEye(ex, ey, ez);
+        // The ledge's cell is real (a ray hit the ledge); the fill starts from it.
+        CellPos ledgeCell = new CellPos(0, 5, 0, 8);
+        state.markCellVisible(ledgeCell);
+        state.offerAirFill(ledgeCell);
+        RaytraceEngine.RayContext look = context(engine, world, settings, grid, terrain);
+        assertTrue(gap == look.sees(ex, ey, ez, 0.5, 39.99, 7.5, 0), "the notch must be in view exactly when the gap is there");
+        for (int scan = 0; scan < 1000 && state.hasAirFill(); scan++) {
+            RaytraceEngine.RayContext fillCtx = context(engine, world, settings, grid, terrain);
+            fillCtx.steps = 200_000;
+            engine.fillOpenAir(state, fillCtx, ex, ey, ez, 40, 512, new ArrayList<>());
+        }
+        assertEquals(gap, state.isCellVisible(new CellPos(0, 4, 0, 8)), gap ? "the floor cell seen through the gap stayed fake" : "a floor cell wholly under the ledge turned real");
+    }
+    // Whether any point of the cell (a 5 x 5 x 5 lattice, its faces a hair inside, and the middle of every block on each face, a hair
+    // inside) is on a clear line from the eye.
     private static boolean anyPointInPlainSight(RaytraceEngine.RayContext reference, double ex, double ey, double ez, CellPos cell) {
+        for (int axis = 0; axis < 3; axis++) {
+            for (int side = 0; side < 2; side++) {
+                double plane = side == 0 ? 0.01 : SIZE - 0.01;
+                for (int a = 0; a < SIZE; a++) {
+                    for (int b = 0; b < SIZE; b++) {
+                        double x = cell.minBlockX() + (axis == 0 ? plane : a + 0.5);
+                        double y = cell.minBlockY() + (axis == 1 ? plane : (axis == 0 ? a : b) + 0.5);
+                        double z = cell.minBlockZ() + (axis == 2 ? plane : b + 0.5);
+                        if (reference.sees(ex, ey, ez, x, y, z, 0)) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
         for (int i = 0; i <= 4; i++) {
             for (int j = 0; j <= 4; j++) {
                 for (int k = 0; k <= 4; k++) {
@@ -281,8 +344,12 @@ class OpenAirFillTest {
     }
 
     private static RaytraceEngine.RayContext context(RaytraceEngine engine, World world, WorldSettings settings, GridSettings.BlockGrid grid) {
+        return context(engine, world, settings, grid, OpenAirFillTest::solid);
+    }
+
+    private static RaytraceEngine.RayContext context(RaytraceEngine engine, World world, WorldSettings settings, GridSettings.BlockGrid grid, RaytraceEngine.TestTerrain terrain) {
         RaytraceEngine.RayContext ctx = engine.new RayContext(world, settings, grid, Integer.MAX_VALUE, Long.MAX_VALUE);
-        ctx.testTerrain = OpenAirFillTest::solid;
+        ctx.testTerrain = terrain;
         return ctx;
     }
 

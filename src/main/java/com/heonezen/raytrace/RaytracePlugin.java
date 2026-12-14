@@ -17,7 +17,7 @@ import org.bukkit.plugin.java.JavaPlugin;
 
 import java.util.List;
 
-// Packet-level anti-ESP and anti-freecam protection for Paper and Folia.
+// Packet-level anti-ESP and anti-Xray protection for Paper and Folia.
 public final class RaytracePlugin extends JavaPlugin {
 
     private RaytraceConfig config;
@@ -25,6 +25,7 @@ public final class RaytracePlugin extends JavaPlugin {
     private String buildStamp = "unknown";
 
     @Override
+    @SuppressWarnings("deprecation")
     public void onEnable() {
         this.buildStamp = readBuildStamp();
         this.config = new RaytraceConfig(this);
@@ -55,13 +56,13 @@ public final class RaytracePlugin extends JavaPlugin {
         report.check("positional effects", engine.effectPositionSupportProblem(), "sounds, particles, explosions and block events may reveal hidden activity");
         report.check("entity spawn filter", NativeProtocol.entitySpawnSupportProblem(), "a hidden entity may be visible for a moment before the scan removes it");
         report.check("block shapes", com.heonezen.raytrace.util.NmsBlockReader.shapesAvailable() ? null : com.heonezen.raytrace.util.NmsBlockReader.shapeFailure(), "partial blocks (stairs, slabs) count as full blocks");
+        report.check("light resend", com.heonezen.raytrace.util.NmsBlockReader.lightUpdateProblem(), "terrain that turns real keeps the dark light of its mask until the server sends light there again");
         report.check("packet bundles", engine.bundleSupportProblem(), "spawns inside bundles may be visible for a moment");
         report.groupDone();
 
         runSelfTestLater(report);
     }
 
-    // Collects the start-up checks, which finish on different threads, into one line; every failure is a warning with its reason.
     // "minecraft:overworld, minecraft:the_nether" reads better in a log line as "overworld, the_nether".
     private static String worldNames(List<String> worlds) {
         if (worlds.isEmpty()) {
@@ -77,6 +78,7 @@ public final class RaytracePlugin extends JavaPlugin {
         return line.toString();
     }
 
+    // Collects the start-up checks, which finish on different threads, into one line; every failure is a warning with its reason.
     private final class SelfCheckReport {
         private int groupsLeft;
         private int passed;

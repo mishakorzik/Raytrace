@@ -27,6 +27,10 @@ JAVA = {
     25: os.environ.get("JAVA25", "java"),
 }
 PRINT_LOCK = threading.Lock()
+# A server that has not reached the self-check summary after this long is killed, so one hung server cannot hang the run.
+START_LIMIT_SECONDS = 900
+# Downloads (the game, its libraries) trust what Windows trusts, as a proxy or antivirus may sign HTTPS itself.
+TRUST = ["-Djavax.net.ssl.trustStoreType=Windows-ROOT"] if os.name == "nt" else []
 
 
 def java_major(version):
@@ -55,7 +59,7 @@ def server_url(project, version):
     return builds[0]["downloads"]["server:default"]["url"]
 
 
-def prepare(work, plugin_jar, project, version):
+def prepare(work, plugin_jar, project, version, port):
     directory = os.path.join(work, project + "-" + version)
     if os.path.isdir(directory):
         shutil.rmtree(directory)
@@ -64,17 +68,21 @@ def prepare(work, plugin_jar, project, version):
     with open(os.path.join(directory, "eula.txt"), "w") as eula:
         eula.write("eula=true\n")
     with open(os.path.join(directory, "server.properties"), "w") as properties:
-        properties.write("online-mode=false\nview-distance=4\nsimulation-distance=4\nmax-players=5\nspawn-protection=0\n")
+        # A port of its own: servers run in parallel.
+        properties.write("online-mode=false\nserver-port=%d\nview-distance=4\nsimulation-distance=4\nmax-players=5\nspawn-protection=0\n" % port)
     shutil.copy(plugin_jar, os.path.join(directory, "plugins"))
     return directory
 
 
 def run(directory, version, timeout):
     java = JAVA[java_major(version)]
-    process = subprocess.Popen([java, "-Xmx2G", "-jar", "server.jar", "nogui"], cwd=directory,
-                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    process = subprocess.Popen([java, "-Xmx2G"] + TRUST + ["-jar", "server.jar", "nogui"], cwd=directory,
+                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")
     lines, summary, problems = [], None, []
+    watchdog = threading.Timer(START_LIMIT_SECONDS, process.kill)
+    watchdog.start()
     try:
+        # Read to the end: a server that cannot write its shutdown log to a full pipe never exits.
         for line in process.stdout:
             plain = line.rstrip()
             if "[Raytrace]" in plain:
@@ -83,9 +91,8 @@ def run(directory, version, timeout):
                     summary = plain
                     process.stdin.write("stop\n")
                     process.stdin.flush()
-            if summary is not None and "Closing Server" in plain:
-                break
     finally:
+        watchdog.cancel()
         try:
             process.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
@@ -137,10 +144,10 @@ def main(argv):
     os.makedirs(work, exist_ok=True)
     failures = []
 
-    def one(target):
+    def one(target, port):
         project, version = target.split("/", 1)
         try:
-            directory = prepare(work, plugin_jar, project, version)
+            directory = prepare(work, plugin_jar, project, version, port)
             lines, summary, problems = run(directory, version, timeout)
             report(target, lines, summary, problems)
             if summary is None or problems:
@@ -153,12 +160,12 @@ def main(argv):
             failures.append(target)
 
     if parallel <= 1:
-        for target in targets:
-            one(target)
+        for index, target in enumerate(targets):
+            one(target, 25600 + index)
     else:
         threads = []
-        for target in targets:
-            thread = threading.Thread(target=one, args=(target,))
+        for index, target in enumerate(targets):
+            thread = threading.Thread(target=one, args=(target, 25600 + index))
             thread.start()
             threads.append(thread)
             while len([t for t in threads if t.is_alive()]) >= parallel:

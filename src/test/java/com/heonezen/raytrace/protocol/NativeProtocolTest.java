@@ -2,7 +2,6 @@ package com.heonezen.raytrace.protocol;
 
 import org.junit.jupiter.api.Test;
 
-import java.lang.reflect.Method;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
@@ -78,21 +77,26 @@ class NativeProtocolTest {
     }
 
     @Test
-    void shallowCopyLeavesTheSharedOriginalUntouched() throws Exception {
-        Method shallowCopy = NativeProtocol.class.getDeclaredMethod("shallowCopy", Object.class);
-        shallowCopy.setAccessible(true);
+    void copyWithLeavesTheSharedOriginalUntouched() {
         byte[] buffer = {1, 2, 3};
         List<Object> entities = List.of("chest");
         FakePacket original = new FakePacket(5, 1.0, buffer, entities);
-        FakePacket copy = (FakePacket) shallowCopy.invoke(null, original);
+        FakePacket copy = (FakePacket) NativeProtocol.copyWith(FakePacket.class, original, new String[]{"buffer"}, new Object[]{new byte[]{9}});
         assertNotSame(original, copy);
         assertEquals(5, NativeProtocol.readEntityId(copy, "id"));
         assertEquals(99, NativeProtocol.get(copy, "inherited"));
         assertSame(entities, NativeProtocol.get(copy, "blockEntitiesData"));
-        NativeProtocol.set(copy, "buffer", new byte[]{9});
+        assertArrayEquals(new byte[]{9}, (byte[]) NativeProtocol.get(copy, "buffer"));
         assertSame(buffer, NativeProtocol.get(original, "buffer"), "the original keeps its own data");
     }
 
+    @Test
+    void copyWithBuildsAPacketFromNothing() {
+        FakePacket made = (FakePacket) NativeProtocol.copyWith(FakePacket.class, null, new String[]{"id", "x"}, new Object[]{7, 2.5});
+        assertEquals(7, NativeProtocol.readEntityId(made, "id"));
+        assertEquals(2.5, made.getX());
+        assertNull(NativeProtocol.get(made, "buffer"));
+    }
     static final class Numbers {
         private final int primitive = -98_765;
         private final Integer boxed = 1_234_567;
@@ -148,15 +152,18 @@ class NativeProtocolTest {
         assertEquals(List.of("b"), NativeProtocol.get(copy, "blockEntitiesData"));
         assertEquals(List.of("a"), NativeProtocol.get(original, "blockEntitiesData"));
         assertEquals(5, NativeProtocol.readEntityId(copy, "id"));
-        record Sealed(int value) {}
-        assertNull(NativeProtocol.withField(new Sealed(1), "value", 2));
     }
 
+    // Shaped like the newest game versions' record packets (26.x makes the chunk packet a record).
+    record RecordPacket(int x, int z, Object chunkData, Object lightData) {}
+
     @Test
-    void recordsAreNeverShallowCopied() throws Exception {
-        record Sealed(int value) {}
-        Method shallowCopy = NativeProtocol.class.getDeclaredMethod("shallowCopy", Object.class);
-        shallowCopy.setAccessible(true);
-        assertNull(shallowCopy.invoke(null, new Sealed(1)), "final record fields cannot be rewritten, so no copy");
+    void recordsAreRebuiltThroughTheirCanonicalConstructor() {
+        RecordPacket original = new RecordPacket(3, -4, "data", "light");
+        Object copy = NativeProtocol.withField(original, "chunkData", "masked");
+        assertNotSame(original, copy);
+        assertEquals(new RecordPacket(3, -4, "masked", "light"), copy);
+        assertEquals("data", original.chunkData(), "the original keeps its own data");
+        assertNull(NativeProtocol.copyWith(RecordPacket.class, original, new String[]{"missing"}, new Object[]{1}), "an unknown component gives no copy");
     }
 }

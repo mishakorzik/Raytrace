@@ -8,10 +8,12 @@ public final class BlockRay {
     // A block crossed for less than this distance is treated as a corner clip.
     private static final double CORNER_CLIP_SIZE = 0.12;
     private BlockRay() {}
+
     // Counts solid blocks strictly between two points, stopping after stopAfter.
     public static int countOccluding(World world, double ex, double ey, double ez, double tx, double ty, double tz, int stopAfter) {
         return countOccluding(world, ex, ey, ez, tx, ty, tz, stopAfter, null, 0, false, 0);
     }
+
     // Same as above, but lets a ray pass up to allowedCornerSkips thin corner clips.
     public static int countOccluding(World world, double ex, double ey, double ez, double tx, double ty, double tz, int stopAfter, int allowedCornerSkips) {
         return countOccluding(world, ex, ey, ez, tx, ty, tz, stopAfter, null, 0, false, allowedCornerSkips);

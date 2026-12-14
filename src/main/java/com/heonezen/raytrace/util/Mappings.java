@@ -244,11 +244,14 @@ public final class Mappings {
         for (Class<?> current = owner; current != null; current = current.getSuperclass()) {
             String runtime = FIELDS.get(mojangName(current) + "#" + mojangName);
             if (runtime != null) {
-                Field found = current.getDeclaredField(runtime);
-                if (!java.lang.reflect.Modifier.isPublic(found.getModifiers())) {
-                    throw new NoSuchFieldException(mojangName);
+                try {
+                    Field found = current.getDeclaredField(runtime);
+                    if (java.lang.reflect.Modifier.isPublic(found.getModifiers())) {
+                        return found;
+                    }
+                } catch (NoSuchFieldException ignored) {
+                    // keep walking up, as the mods' Mappings.field does
                 }
-                return found;
             }
         }
         return owner.getField(unmapped(owner, mojangName));

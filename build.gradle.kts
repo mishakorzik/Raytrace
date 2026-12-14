@@ -7,7 +7,7 @@ plugins {
 }
 
 group = "com.heonezen"
-version = "1.0.5"
+version = "1.0.6"
 
 // The plugin is compiled against the 1.20.4 API on Java 17: the newest API that still runs on Java 17. Newer calls sit in compat
 // and are used only when the server has them. -PpaperVersion=1.21.11-R0.1-SNAPSHOT -PjavaRelease=21 builds against the newest.
@@ -38,12 +38,14 @@ tasks.withType<JavaCompile>().configureEach {
 }
 
 val buildStamp: String = ZonedDateTime.now(ZoneOffset.UTC).format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm"))
+// Captured while configuring: the resource expansion runs at execution time, where reading Task.project is deprecated.
+val modVersion: String = project.version.toString()
 
 tasks.processResources {
-    inputs.property("version", project.version)
+    inputs.property("version", modVersion)
     inputs.property("built", buildStamp)
     filesMatching(listOf("plugin.yml", "build.properties")) {
-        expand("version" to project.version, "built" to buildStamp)
+        expand("version" to modVersion, "built" to buildStamp)
     }
 }
 
@@ -54,6 +56,7 @@ tasks.test {
 
 tasks.jar {
     archiveBaseName.set("Raytrace")
+    from("LICENSE") { rename { "LICENSE_Raytrace" } }
     manifest {
         attributes(
             // Server internals are named the Mojang way: Paper must not remap this plugin.

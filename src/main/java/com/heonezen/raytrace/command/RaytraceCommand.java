@@ -72,6 +72,10 @@ public final class RaytraceCommand implements CommandExecutor, TabCompleter {
             String partial = args[0].toLowerCase(java.util.Locale.ROOT);
             return SUBCOMMANDS.stream().filter(sub -> sub.startsWith(partial)).toList();
         }
+        if (args.length == 2 && args[0].equalsIgnoreCase("why")) {
+            // Null asks Bukkit for its own completion: the names of the online players, as the mods suggest them.
+            return null;
+        }
         return List.of();
     }
 }

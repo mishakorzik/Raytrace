@@ -19,16 +19,15 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.logging.Level;
 
 // Loads config.yml into immutable settings and reloads it on demand.
 public final class RaytraceConfig {
 
     private static final int MIN_GRID_SIZE = 1;
     private static final int MAX_BLOCK_GRID_SIZE = 16;
-    private static final int MAX_ENTITY_GRID_SIZE = 9;
+    private static final int MAX_ENTITY_GRID_SIZE = 16;
     private static final int DEFAULT_BLOCK_GRID_SIZE = 8;
-    private static final int DEFAULT_ENTITY_GRID_SIZE = 4;
+    private static final int DEFAULT_ENTITY_GRID_SIZE = 8;
     // Defaults must match the bundled config.yml: a missing key falls back to these, not to the jar's file.
     private static final int DEFAULT_SURFACE_BUFFER = 4;
 
@@ -55,7 +54,7 @@ public final class RaytraceConfig {
     private static final long DEFAULT_ENTITY_SCAN_MICROS_PER_TICK = 4_000L;
 
     private volatile boolean hideLocatorPositions = true;
-    private volatile GridSettings grids = new GridSettings(new GridSettings.BlockGrid(DEFAULT_BLOCK_GRID_SIZE, 1, 2L, 1.2, 6.0, 4.0, DEFAULT_MAX_STEPS, DEFAULT_TARGET_RAYS, DEFAULT_MAX_REVEALED, DEFAULT_SCAN_MICROS, DEFAULT_SCAN_MICROS_PER_TICK, 1), new GridSettings.EntityGrid(4, 2L, 128.0, 1, DEFAULT_ENTITY_SCAN_MICROS, DEFAULT_ENTITY_SCAN_MICROS_PER_TICK));
+    private volatile GridSettings grids = new GridSettings(new GridSettings.BlockGrid(DEFAULT_BLOCK_GRID_SIZE, 1, 2L, 1.2, 6.0, 4.0, DEFAULT_MAX_STEPS, DEFAULT_TARGET_RAYS, DEFAULT_MAX_REVEALED, DEFAULT_SCAN_MICROS, DEFAULT_SCAN_MICROS_PER_TICK, 1), new GridSettings.EntityGrid(8, 2L, 128.0, 1, DEFAULT_ENTITY_SCAN_MICROS, DEFAULT_ENTITY_SCAN_MICROS_PER_TICK));
 
     public RaytraceConfig(Plugin plugin) {
         this.plugin = plugin;
@@ -77,7 +76,7 @@ public final class RaytraceConfig {
             plugin.reloadConfig();
             config = plugin.getConfig();
         } catch (IOException | InvalidConfigurationException exception) {
-            plugin.getLogger().log(Level.SEVERE, "config.yml cannot be read: " + exception.getMessage(), exception);
+            plugin.getLogger().severe(YamlErrors.explain(exception));
             if (loaded) {
                 plugin.getLogger().severe("The previous settings stay active.");
                 return false;
@@ -256,6 +255,11 @@ public final class RaytraceConfig {
                 plugin.getLogger().warning(path + key + ": '" + raw + "' is not a number; using " + defaultValue + ".");
                 return defaultValue;
             }
+        }
+        if (Double.isNaN(value) || Double.isInfinite(value)) {
+            // YAML's .nan and .inf are numbers to the parser, but no setting: rounding them would give 0 or a clamped extreme.
+            plugin.getLogger().warning(path + key + ": '" + raw + "' is not a number; using " + defaultValue + ".");
+            return defaultValue;
         }
         if (value != Math.rint(value)) {
             plugin.getLogger().warning(path + key + ": " + raw + " must be a whole number; using " + Math.round(value) + ".");

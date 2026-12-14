@@ -4,7 +4,7 @@ main: com.heonezen.raytrace.RaytracePlugin
 api-version: '1.18'
 author: com.heonezen
 folia-supported: true
-description: Packet-level anti-ESP and anti-freecam protection. Hides terrain, ores, entities and hidden activity from clients until a player can legitimately see it.
+description: Packet-level anti-ESP and anti-Xray protection. Hides terrain, ores, entities and hidden activity from clients until a player can legitimately see it.
 website: https://github.com/mishakorzik/Raytrace
 commands:
   raytrace:

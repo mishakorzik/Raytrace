@@ -15,6 +15,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
 import java.util.function.Predicate;
 
 // Per-player state. Netty threads touch only the concurrent fields; everything else is tick-thread only.
@@ -45,6 +46,8 @@ final class PlayerState {
         int cellVersion;
         long tick;
         int scanId;
+        // The entity's larger size (width or height): how far from the line between the eye and the entity its sight rays run.
+        double reach;
         boolean hidden;
         // Hidden because it is in hidden terrain (underground), not just behind a wall: no grace delay.
         boolean hiddenTerrain;
@@ -410,7 +413,8 @@ final class PlayerState {
         return !cells.isEmpty();
     }
 
-    // Bumped whenever the set of earned cells changes; entity verdicts depend on it.
+    // Bumped whenever the set of earned cells changes, or more blocks changed near the viewer at once than are kept one by one;
+    // entity verdicts depend on it.
     int cellVersion() {
         return cellVersion.get();
     }
@@ -478,6 +482,8 @@ final class PlayerState {
     private volatile boolean hiddenChangesPending;
     long[] hiddenChangeScratch = new long[HIDDEN_CHANGES_MAX];
     RaytraceEngine.MaskProbe entityProbe;
+    // The chunk-mask view of this player, reused for every chunk packet (one network thread at a time).
+    RaytraceEngine.ChunkVisibility chunkVisibility;
 
     void noteHiddenChange(int x, int y, int z) {
         synchronized (hiddenChanges) {
@@ -499,6 +505,92 @@ final class PlayerState {
             System.arraycopy(hiddenChanges, 0, into, 0, count);
             hiddenChangeCount = 0;
             return count;
+        }
+    }
+
+    // Block changes sent to the viewer near it (any thread): a door that opens, a wall that is built or broken. An entity verdict
+    // whose sight line runs past one is traced again at the next scan, instead of being kept until it ages out - a mob behind a
+    // door that opened would show up late, and one judged behind a wall that is gone again would still be hidden.
+    static final int OCCLUSION_CHANGES_MAX = 64;
+    private final long[] occlusionChanges = new long[OCCLUSION_CHANGES_MAX];
+    private int occlusionChangeCount;
+    private boolean occlusionChangesOverflowed;
+    private volatile boolean occlusionChangesPending;
+    // Tick thread only: the changes being applied, and the visitor that applies them (made once, so applying allocates nothing).
+    private final long[] appliedChanges = new long[OCCLUSION_CHANGES_MAX];
+    private int appliedChangeCount;
+    private final Consumer<EntityCheck> staleIfCrossed = this::staleIfCrossed;
+    // How far past an entity's reach a changed block still counts as on its sight line: half a block's diagonal, plus how far the
+    // eye and the entity may each move before the verdict is traced again anyway (0.25 blocks, ENTITY_VERDICT_MOVE_SQ).
+    private static final double SIGHT_LINE_MARGIN = 0.87 + 0.25 + 0.25;
+
+    void noteOcclusionChange(int x, int y, int z) {
+        synchronized (occlusionChanges) {
+            if (occlusionChangeCount < OCCLUSION_CHANGES_MAX) {
+                occlusionChanges[occlusionChangeCount++] = CellPos.pack(x, y, z);
+            } else {
+                occlusionChangesOverflowed = true;
+            }
+            occlusionChangesPending = true;
+        }
+    }
+
+    // Too many changes at once to keep (any thread): every verdict is made stale.
+    void noteManyOcclusionChanges() {
+        synchronized (occlusionChanges) {
+            occlusionChangesOverflowed = true;
+            occlusionChangesPending = true;
+        }
+    }
+
+    // Tick thread: the verdicts the block changes noted since the last call may have altered are made stale. When more changed
+    // than were kept (an explosion, a piston line), every verdict is.
+    void applyOcclusionChanges() {
+        if (!occlusionChangesPending) {
+            return;
+        }
+        boolean overflowed;
+        synchronized (occlusionChanges) {
+            occlusionChangesPending = false;
+            appliedChangeCount = occlusionChangeCount;
+            System.arraycopy(occlusionChanges, 0, appliedChanges, 0, appliedChangeCount);
+            occlusionChangeCount = 0;
+            overflowed = occlusionChangesOverflowed;
+            occlusionChangesOverflowed = false;
+        }
+        if (overflowed) {
+            cellVersion.incrementAndGet();
+        } else if (appliedChangeCount > 0 && !entityChecks.isEmpty()) {
+            entityChecks.forEachValue(staleIfCrossed);
+        }
+    }
+
+    // Stale when a changed block lies within the entity's reach of the line from the eye to the entity's middle: every sample ray
+    // of the entity runs inside that distance of the line.
+    private void staleIfCrossed(EntityCheck check) {
+        double ex = check.eyeX;
+        double ey = check.eyeY;
+        double ez = check.eyeZ;
+        double sx = check.x - ex;
+        double sy = check.y + check.reach * 0.5 - ey;
+        double sz = check.z - ez;
+        double lengthSq = sx * sx + sy * sy + sz * sz;
+        double radius = check.reach + SIGHT_LINE_MARGIN;
+        double radiusSq = radius * radius;
+        for (int i = 0; i < appliedChangeCount; i++) {
+            long packed = appliedChanges[i];
+            double px = CellPos.unpackX(packed) + 0.5 - ex;
+            double py = CellPos.unpackY(packed) + 0.5 - ey;
+            double pz = CellPos.unpackZ(packed) + 0.5 - ez;
+            double t = lengthSq <= 0.0 ? 0.0 : Math.max(0.0, Math.min(1.0, (px * sx + py * sy + pz * sz) / lengthSq));
+            double dx = px - t * sx;
+            double dy = py - t * sy;
+            double dz = pz - t * sz;
+            if (dx * dx + dy * dy + dz * dz <= radiusSq) {
+                // Any other value than the current version is stale, and the version only ever grows.
+                check.cellVersion = cellVersion.get() - 1;
+                return;
+            }
         }
     }
 
@@ -650,17 +742,24 @@ final class PlayerState {
     // Frontier growth (tick thread only): far cells a ray reached, whose neighbours are checked with rays aimed straight at them.
     private static final int FRONTIER_MAX_CELLS = 65_536;
 
-    // A cell waiting for its neighbours to be tested; the lowest priority (nearest the crosshair) goes first.
-    private record FrontierCell(long key, double priority) {}
-
-    private final java.util.PriorityQueue<FrontierCell> frontier = new java.util.PriorityQueue<>(java.util.Comparator.comparingDouble(FrontierCell::priority));
+    // Cells waiting for their neighbours to be tested, lowest priority (nearest the crosshair) first: a binary min-heap on primitive
+    // arrays (packed cell key, priority), so queueing a cell allocates nothing.
+    private static final int FRONTIER_INITIAL_CAPACITY = 256;
+    private long[] frontierKeys = new long[FRONTIER_INITIAL_CAPACITY];
+    private double[] frontierPriorities = new double[FRONTIER_INITIAL_CAPACITY];
+    private int frontierSize;
     private final LongIntMap frontierSeen = new LongIntMap(256);
     // The targeted-ray budget of this idle period; -1 until the engine sets it.
     private int frontierBudget = -1;
     private int frontierRaysLeft = -1;
 
     private void resetFrontier() {
-        frontier.clear();
+        frontierSize = 0;
+        if (frontierKeys.length > 4096) {
+            // A long idle period must not pin a large queue for the rest of the session.
+            frontierKeys = new long[FRONTIER_INITIAL_CAPACITY];
+            frontierPriorities = new double[FRONTIER_INITIAL_CAPACITY];
+        }
         frontierSeen.clear();
         frontierBudget = -1;
         frontierRaysLeft = -1;
@@ -696,22 +795,69 @@ final class PlayerState {
     // Adds a reached cell whose neighbours still have to be checked.
     void offerFrontierSeed(long cellKey, double priority) {
         if (markFrontierSeen(cellKey)) {
-            frontier.add(new FrontierCell(cellKey, priority));
+            pushFrontier(cellKey, priority);
         }
     }
 
     // Adds a cell that was just reached (already marked as seen).
     void enqueueFrontier(long cellKey, double priority) {
-        frontier.add(new FrontierCell(cellKey, priority));
+        pushFrontier(cellKey, priority);
     }
 
     boolean hasFrontier() {
-        return !frontier.isEmpty() && frontierRaysLeft != 0;
+        return frontierSize > 0 && frontierRaysLeft != 0;
     }
 
     // Takes the most important waiting cell. A cell that could not be finished goes back with enqueueFrontier.
     long pollFrontier() {
-        return frontier.poll().key();
+        long result = frontierKeys[0];
+        int last = --frontierSize;
+        if (last > 0) {
+            long key = frontierKeys[last];
+            double priority = frontierPriorities[last];
+            int index = 0;
+            // Sift down.
+            while (true) {
+                int child = 2 * index + 1;
+                if (child >= last) {
+                    break;
+                }
+                if (child + 1 < last && frontierPriorities[child + 1] < frontierPriorities[child]) {
+                    child++;
+                }
+                if (frontierPriorities[child] >= priority) {
+                    break;
+                }
+                frontierKeys[index] = frontierKeys[child];
+                frontierPriorities[index] = frontierPriorities[child];
+                index = child;
+            }
+            frontierKeys[index] = key;
+            frontierPriorities[index] = priority;
+        }
+        return result;
+    }
+
+    private void pushFrontier(long key, double priority) {
+        // A priority that is not a number goes last, as Double.compare would order it.
+        double value = Double.isNaN(priority) ? Double.POSITIVE_INFINITY : priority;
+        if (frontierSize == frontierKeys.length) {
+            frontierKeys = java.util.Arrays.copyOf(frontierKeys, frontierSize * 2);
+            frontierPriorities = java.util.Arrays.copyOf(frontierPriorities, frontierSize * 2);
+        }
+        int index = frontierSize++;
+        // Sift up.
+        while (index > 0) {
+            int parent = (index - 1) >>> 1;
+            if (frontierPriorities[parent] <= value) {
+                break;
+            }
+            frontierKeys[index] = frontierKeys[parent];
+            frontierPriorities[index] = frontierPriorities[parent];
+            index = parent;
+        }
+        frontierKeys[index] = key;
+        frontierPriorities[index] = value;
     }
 
     // How many targeted rays this idle period has used (self-check).
@@ -1070,11 +1216,6 @@ final class PlayerState {
     void endEntityScan(int scanId) {
         endingScanId = scanId;
         entityChecks.removeIf(staleCheck);
-    }
-
-    // Drops cached entity verdicts, so the next scan re-traces them.
-    void invalidateEntityChecks() {
-        entityChecks.clear();
     }
 
     // Client resets (login, respawn, world change) seen on the Netty thread; the tick thread catches up with them.

@@ -126,9 +126,13 @@ public final class WorldSettings {
         return terrainMaskingEnabled() && y >= worldMinY && y < maskCeilingY;
     }
 
+    // The fake block at this Y, or null for a world without layers.
     public Material fakeBlockFor(int y) {
         int[] tops = bandTops;
         Material[] blocks = bandBlocks;
+        if (blocks.length == 0) {
+            return null;
+        }
         Material result = blocks[blocks.length - 1];
         for (int i = 0; i < tops.length; i++) {
             if (y < tops[i]) {

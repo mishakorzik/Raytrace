@@ -25,8 +25,8 @@ public final class SurfaceHeights {
     static final int UNKNOWN = Integer.MIN_VALUE;
 
     // Surface materials treated as soil: the walkable layer that stays real under the surface buffer.
-    // Listed by name: MUD and the mangrove blocks do not exist before 1.19.
-    private static final Set<Material> SOFT_SURFACE_BLOCKS = materials("DIRT", "GRASS_BLOCK", "PODZOL", "MYCELIUM", "COARSE_DIRT", "ROOTED_DIRT", "MUD", "SAND", "RED_SAND", "GRAVEL", "CLAY", "SNOW", "SNOW_BLOCK", "ICE", "PACKED_ICE", "BLUE_ICE", "MAGMA_BLOCK", "SOUL_SAND", "SOUL_SOIL");
+    // Listed by name: MUD and the mangrove blocks do not exist before 1.19. The same list as the mods' BlockStates.SOFT_SURFACE_NAMES.
+    private static final Set<Material> SOFT_SURFACE_BLOCKS = materials("DIRT", "GRASS_BLOCK", "PODZOL", "MYCELIUM", "COARSE_DIRT", "ROOTED_DIRT", "MUD", "SAND", "RED_SAND", "GRAVEL", "CLAY", "SNOW", "SNOW_BLOCK", "POWDER_SNOW", "ICE", "PACKED_ICE", "BLUE_ICE", "MAGMA_BLOCK", "SOUL_SAND", "SOUL_SOIL", "FARMLAND", "DIRT_PATH", "MOSS_BLOCK");
     private static final Set<Material> WOODY_BLOCKS = materials("BAMBOO", "BAMBOO_BLOCK", "MANGROVE_ROOTS", "MUDDY_MANGROVE_ROOTS", "MUSHROOM_STEM", "CACTUS");
 
     private SurfaceHeights() {}
@@ -43,15 +43,19 @@ public final class SurfaceHeights {
         return result;
     }
 
-    // Wood and leaves per material ordinal, worked out once from the names instead of on every call.
-    private static final boolean[] VEGETATION = vegetationTable();
+    // What a surface is looked through to the ground below, per material ordinal, worked out once from the names instead of on every
+    // call: wood and leaves, so trees leave no fake-stone pillar, and see-through blocks (bars, panes), so what stands under a cage or
+    // a pane roof - the fire and crystal on an End pillar - is not taken for underground and hidden, while it is in plain view and
+    // its light shines out through them.
+    private static final boolean[] COVER = coverTable();
 
-    private static boolean[] vegetationTable() {
+    private static boolean[] coverTable() {
         Material[] all = Material.values();
         boolean[] table = new boolean[all.length];
         for (Material material : all) {
             String name = material.name();
-            table[material.ordinal()] = name.endsWith("_LOG") || name.endsWith("_WOOD") || name.endsWith("_STEM") || name.endsWith("_HYPHAE") || name.endsWith("_LEAVES") || WOODY_BLOCKS.contains(material);
+            table[material.ordinal()] = name.endsWith("_LOG") || name.endsWith("_WOOD") || name.endsWith("_STEM") || name.endsWith("_HYPHAE") || name.endsWith("_LEAVES") || WOODY_BLOCKS.contains(material)
+                    || NmsBlockReader.isSeeThrough(material);
         }
         return table;
     }
@@ -295,22 +299,26 @@ public final class SurfaceHeights {
         return Math.min(configuredCeiling, Math.max(naturalCeiling, minY));
     }
 
-    // Whether the surface is soil, checking the top block and a few blocks below it.
+    // Whether the surface is soil, checking the top block and a few blocks below it through air, exactly as Nms.isSoftSurface does.
     private static boolean isSoftSurface(World world, int chunkX, int chunkZ, int x, int surfaceY, int z) {
         try {
             Chunk chunk = world.getChunkAt(chunkX, chunkZ);
-            Material material = chunk.getBlock(x & 15, surfaceY - 1, z & 15).getType();
-            if (SOFT_SURFACE_BLOCKS.contains(material)) {
+            // World.getHighestBlockYAt answers with the topmost block itself, not the free block above it.
+            if (SOFT_SURFACE_BLOCKS.contains(chunk.getBlock(x & 15, surfaceY, z & 15).getType())) {
                 return true;
             }
-            // Look a little deeper through air, so one dirt block over stone still counts.
-            for (int depth = 2; depth <= 4; depth++) {
-                Material deeper = chunk.getBlock(x & 15, surfaceY - depth, z & 15).getType();
+            int minY = world.getMinHeight();
+            for (int depth = 1; depth <= 4; depth++) {
+                int y = surfaceY - depth;
+                if (y < minY) {
+                    break;
+                }
+                Material deeper = chunk.getBlock(x & 15, y, z & 15).getType();
                 if (SOFT_SURFACE_BLOCKS.contains(deeper)) {
                     return true;
                 }
                 if (deeper != Material.AIR && deeper != Material.CAVE_AIR) {
-                    break;
+                    return false;
                 }
             }
             return false;
@@ -546,13 +554,13 @@ public final class SurfaceHeights {
             }
         }
 
-        // Resolves a height-map surface to real terrain: through vegetation first, then through fluid or an ice cap to the floor.
+        // Resolves a height-map surface to real terrain: through cover first, then through fluid or an ice cap to the floor.
         static int adjustSurface(Object chunk, World world, int x, int z, int surfaceY) {
-            return adjustForFluids(chunk, world, x, z, adjustForVegetation(chunk, world, x, z, surfaceY));
+            return adjustForFluids(chunk, world, x, z, adjustForCover(chunk, world, x, z, surfaceY));
         }
 
-        // Replaces a wood or foliage surface with the ground below, so trees leave no fake-stone pillar.
-        private static int adjustForVegetation(Object chunk, World world, int x, int z, int surfaceY) {
+        // Replaces a surface of cover with the ground below.
+        private static int adjustForCover(Object chunk, World world, int x, int z, int surfaceY) {
             if (chunk == null) {
                 return surfaceY;
             }
@@ -561,7 +569,7 @@ public final class SurfaceHeights {
                 if (surfaceY < minY || surfaceY >= world.getMaxHeight()) {
                     return surfaceY;
                 }
-                if (!isVegetation(materialAt(chunk, x, surfaceY, z))) {
+                if (!isCover(materialAt(chunk, x, surfaceY, z))) {
                     return surfaceY;
                 }
                 for (int y = surfaceY - 1; y >= minY; y--) {
@@ -570,7 +578,8 @@ public final class SurfaceHeights {
                         // Unknown state: keep the height-map answer.
                         return surfaceY;
                     }
-                    if (isVegetation(material) || material == Material.AIR || material == Material.CAVE_AIR || material == Material.VOID_AIR) {
+                    // Below the cover the height map's own rule again: what it does not count (fire, a torch) is looked past.
+                    if (isCover(material) || material == Material.AIR || material == Material.CAVE_AIR || material == Material.VOID_AIR || !countsAsSurface(chunk, x, y, z)) {
                         continue;
                     }
                     return y;
@@ -581,8 +590,15 @@ public final class SurfaceHeights {
             }
         }
 
-        private static boolean isVegetation(Material material) {
-            return material != null && VEGETATION[material.ordinal()];
+        // Whether the MOTION_BLOCKING_NO_LEAVES height map counts a block: it blocks motion or holds fluid, and is no leaf.
+        private static boolean countsAsSurface(Object chunk, int x, int y, int z) {
+            Predicate<Object> predicate = SURFACE_PREDICATE;
+            Object state = predicate == null ? null : stateAt(chunk, x, y, z);
+            return state == null || predicate.test(state);
+        }
+
+        private static boolean isCover(Material material) {
+            return material != null && COVER[material.ordinal()];
         }
 
         // Turns a fluid or ice-capped surface into the seabed below it, scanning with the OCEAN_FLOOR predicate, which ignores fluids.

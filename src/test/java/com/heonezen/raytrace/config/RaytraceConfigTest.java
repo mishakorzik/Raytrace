@@ -39,6 +39,15 @@ class RaytraceConfigTest {
     }
 
     @Test
+    void notANumberAndInfinityFallBackToTheDefault() throws Exception {
+        TestPlugins plugins = new TestPlugins();
+        RaytraceConfig config = parse(plugins, "worlds:\n  world:\n    surface-buffer: .nan\ngrids:\n  blocks:\n    size: .inf\n");
+        assertEquals(4, config.worldSettings(TestWorlds.named("world")).surfaceBuffer(), ".nan must not round to 0");
+        assertEquals(8, config.blockGrid().size(), ".inf must not clamp to the maximum");
+        assertEquals(2, plugins.messages.size(), "each one is reported: " + plugins.messages);
+    }
+
+    @Test
     void codeDefaultsMatchTheBundledFile() throws Exception {
         TestPlugins plugins = new TestPlugins();
         RaytraceConfig fromFile = new RaytraceConfig(plugins.plugin, bundled());

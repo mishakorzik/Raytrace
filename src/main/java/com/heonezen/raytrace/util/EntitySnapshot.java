@@ -135,8 +135,9 @@ public record EntitySnapshot(UUID uuid, int entityId, double x, double y, double
     }
     private static Class<?> load(String name) {
         try {
-            return Mappings.forName(name);
-        } catch (ClassNotFoundException exception) {
+            // Only looked at (handles, isInstance): the class needs no initialising here.
+            return Mappings.forName(name, false, EntitySnapshot.class.getClassLoader());
+        } catch (ClassNotFoundException | LinkageError exception) {
             return null;
         }
     }

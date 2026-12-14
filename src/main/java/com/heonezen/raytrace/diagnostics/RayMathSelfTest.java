@@ -101,6 +101,12 @@ public final class RayMathSelfTest {
         double[] stair = {0.0, 0.0, 0.0, 1.0, 0.5, 1.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0};
         check("a line through the stair notch passes", hits(stair, 5.0, 64.75, 10.25, 15.0, 64.75, 10.25), 0);
         check("a line through the stair step is blocked", hits(stair, 5.0, 64.75, 10.75, 15.0, 64.75, 10.75), 1);
+        // Glass panes and bars are drawn see-through, so they hide nothing; doors and trapdoors are drawn solid.
+        check("a glass pane is see-through", NmsBlockReader.isSeeThrough(Material.GLASS_PANE) ? 1 : 0, 1);
+        check("a stained glass pane is see-through", NmsBlockReader.isSeeThrough(Material.LIME_STAINED_GLASS_PANE) ? 1 : 0, 1);
+        check("iron bars are see-through", NmsBlockReader.isSeeThrough(Material.IRON_BARS) ? 1 : 0, 1);
+        check("a door is not see-through", NmsBlockReader.isSeeThrough(Material.OAK_DOOR) ? 0 : 1, 1);
+        check("a trapdoor is not see-through", NmsBlockReader.isSeeThrough(Material.IRON_TRAPDOOR) ? 0 : 1, 1);
     }
 
     private static int hits(double[] boxes, double sx, double sy, double sz, double tx, double ty, double tz) {
@@ -154,20 +160,6 @@ public final class RayMathSelfTest {
         } catch (Throwable throwable) {
             return null;
         }
-    }
-
-    // Stand-alone entry point: prints the checks and exits non-zero if any of them failed.
-    public static void main(String[] args) {
-        List<Result> results = run();
-        int failures = 0;
-        for (Result result : results) {
-            if (!result.passed()) {
-                failures++;
-            }
-            System.out.println((result.passed() ? "PASS  " : "FAIL  ") + result.name() + (result.detail().isEmpty() ? "" : " -> " + result.detail()));
-        }
-        System.out.println(failures == 0 ? "ALL OK" : (failures + " CHECK(S) FAILED"));
-        System.exit(failures == 0 ? 0 : 1);
     }
 
     // Checks that trees, mountains and soil resolve to the expected masking ceilings.
