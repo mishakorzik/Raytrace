@@ -33,20 +33,25 @@ public final class Mappings {
     }
 
     private static String loaderVersion() {
-        try {
-            Class<?> loader = Class.forName("net.neoforged.fml.loading.FMLLoader", false, LOADER);
-            Object info;
+        for (String className : new String[]{"net.neoforged.fml.loading.FMLLoader", "net.minecraftforge.fml.loading.FMLLoader"}) {
             try {
-                info = loader.getMethod("versionInfo").invoke(null);
-            } catch (NoSuchMethodException newer) {
-                Object current = loader.getMethod("getCurrent").invoke(null);
-                info = current.getClass().getMethod("getVersionInfo").invoke(current);
+                Class<?> loader = Class.forName(className, false, LOADER);
+                Object info;
+                try {
+                    info = loader.getMethod("versionInfo").invoke(null);
+                } catch (NoSuchMethodException newer) {
+                    Object current = loader.getMethod("getCurrent").invoke(null);
+                    info = current.getClass().getMethod("getVersionInfo").invoke(current);
+                }
+                Object version = info.getClass().getMethod("mcVersion").invoke(info);
+                if (version != null) {
+                    return version.toString();
+                }
+            } catch (Throwable missing) {
+                // the other loader
             }
-            Object version = info.getClass().getMethod("mcVersion").invoke(info);
-            return version == null ? null : version.toString();
-        } catch (Throwable throwable) {
-            return null;
         }
+        return null;
     }
 
     // Like Class#getSimpleName, for a class the game may have loaded through another loader.

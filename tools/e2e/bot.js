@@ -7,19 +7,22 @@
 //   room       air x 9..14, y -27..-23, z 9..14; the bot stands at 11.5 -27 11.5, a pig stands at 11.5 -27 13.5
 //   visible    diamond ore at 15 -25 12, in the room's east wall (plain view)
 //   hidden     diamond ore at 17 -25 12, two blocks inside that wall; a chest at 11 -34 11, six blocks under the floor
-//   pocket     air x 18..20, y -26..-24, z 10..12, sealed in stone, with a pig in it
+//   pocket     air x 18..20, y -26..-24, z 10..12, sealed in stone, with a pig in it and glowstone in its corner (20 -24 10)
 // Expected: the visible ore is real; the hidden ore, the chest and the deep stone come as fake deepslate; the hidden pig is never
-// sent, the pig in the room is.
+// sent, the pig in the room is; the pocket's light comes as 0 (the glowstone's light would show the pocket through the stone).
 //
 // Then the console opens a tunnel from the room into the pocket (after PHASE1): the pocket pig must come to the client through the
 // server's entity tracker, and the tunnel must show as air. The console closes the tunnel again (after PHASE2): the pig must be
 // taken away. RESULT carries every finding.
 const mineflayer = require('mineflayer');
 const { Vec3 } = require('vec3');
+// The light as the server sent it: mineflayer's own reading does not follow the game's layout for light updates.
+const { track } = require('./rawlight');
 
 const [host, port, version] = process.argv.slice(2);
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const bot = mineflayer.createBot({ host, port: Number(port), username: 'RtBot', version, auth: 'offline', hideErrors: false });
+const light = track(bot._client, () => bot.game.minY);
 let finished = false;
 
 function finish(result) {
@@ -77,6 +80,8 @@ bot.once('spawn', async () => {
     roomFloor: blockName(11, -28, 11),
     roomPig: pigs.some((e) => Math.abs(e.position.x - 11.5) < 1.5 && Math.abs(e.position.z - 13.5) < 1.5),
     pocketPig: pocketPigSeen(),
+    // The light the client was sent for the sealed pocket: 0 when the light of fake blocks is cleared, 12 next to the glowstone if not.
+    pocketLight: light('block', 19, -25, 11) || 0,
   };
   console.log('PHASE1 ' + JSON.stringify(result));
   // The console opens the tunnel now; look through it at the pocket.

@@ -89,6 +89,8 @@ final class VisibleCells {
     private volatile int maxY = DEFAULT_MAX_Y;
     // Keys of columns to drop, reused between calls (writer only).
     private long[] dropBuffer = new long[64];
+    // How many keys of dropBuffer are in use (writer only).
+    private int dropCount;
 
     static long columnKey(int chunkX, int chunkZ) {
         return ((long) chunkX << 32) ^ (chunkZ & 0xffffffffL);
@@ -212,19 +214,19 @@ final class VisibleCells {
 
     // Forgets every column outside the square radius; returns how many cells they held.
     synchronized int forgetOutside(int centerChunkX, int centerChunkZ, int radiusChunks) {
-        int[] count = {0};
+        dropCount = 0;
         columns.forEach((key, column) -> {
             int columnX = (int) (key >> 32);
             int columnZ = (int) key;
             if (Math.abs(columnX - centerChunkX) > radiusChunks || Math.abs(columnZ - centerChunkZ) > radiusChunks) {
-                if (count[0] == dropBuffer.length) {
-                    dropBuffer = java.util.Arrays.copyOf(dropBuffer, count[0] * 2);
+                if (dropCount == dropBuffer.length) {
+                    dropBuffer = java.util.Arrays.copyOf(dropBuffer, dropCount * 2);
                 }
-                dropBuffer[count[0]++] = key;
+                dropBuffer[dropCount++] = key;
             }
         });
         int forgotten = 0;
-        for (int i = 0; i < count[0]; i++) {
+        for (int i = 0; i < dropCount; i++) {
             Column removed = columns.remove(dropBuffer[i]);
             if (removed != null) {
                 forgotten += removed.count;

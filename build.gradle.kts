@@ -14,9 +14,12 @@ plugins {
 }
 
 group = "com.heonezen"
-version = "1.0.5"
+version = "1.0.6"
 
-// One jar for NeoForge on Minecraft 1.20.2 - 26.x: compiled for Java 17 (what 1.20.2 - 1.20.4 run on, see options.release below)
+// This folder builds the NeoForge jar.
+val jarName = "Raytrace-NeoForge"
+
+// One jar for NeoForge on Minecraft 1.20.2 - 26.3: compiled for Java 17 (what 1.20.2 - 1.20.4 run on, see options.release below)
 // and against no Minecraft version at all. Every game class is reached by name at runtime, so nothing here depends on one game
 // version. The only NeoForge type named at compile time is @Mod, and that comes from the stub source set, which is never shipped.
 
@@ -27,7 +30,7 @@ repositories {
 
 val stubs: SourceSet = sourceSets.create("stubs")
 
-val shade: Configuration by configurations.creating
+val shade: Configuration = configurations.create("shade")
 
 dependencies {
     // All of these ship with NeoForge or the game itself: compiled against, never bundled.
@@ -53,6 +56,7 @@ dependencies {
 sourceSets.main {
     compileClasspath += stubs.output
 }
+
 sourceSets.test {
     compileClasspath += stubs.output
     runtimeClasspath += stubs.output
@@ -65,12 +69,14 @@ tasks.withType<JavaCompile>().configureEach {
 }
 
 val buildStamp: String = ZonedDateTime.now(ZoneOffset.UTC).format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm"))
+// Captured while configuring: the resource expansion runs at execution time, where reading Task.project is deprecated.
+val modVersion: String = project.version.toString()
 
 tasks.processResources {
-    inputs.property("version", project.version)
+    inputs.property("version", modVersion)
     inputs.property("built", buildStamp)
     filesMatching(listOf("META-INF/mods.toml", "META-INF/neoforge.mods.toml", "raytrace/build.properties")) {
-        expand("version" to project.version, "built" to buildStamp)
+        expand("version" to modVersion, "built" to buildStamp)
     }
 }
 
@@ -85,7 +91,7 @@ tasks.jar {
 }
 
 tasks.shadowJar {
-    archiveBaseName.set("Raytrace-NeoForge")
+    archiveBaseName.set(jarName)
     archiveClassifier.set("")
     configurations = listOf(shade)
     relocate("org.yaml.snakeyaml", "com.heonezen.raytrace.lib.snakeyaml")

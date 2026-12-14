@@ -18,23 +18,13 @@ public final class BlockRay {
         boolean occludes(int x, int y, int z);
     }
 
-    // Counts solid blocks strictly between two points, stopping after stopAfter.
-    public static int countOccluding(GameWorld world, double ex, double ey, double ez, double tx, double ty, double tz, int stopAfter) {
-        return countOccluding(world, null, ex, ey, ez, tx, ty, tz, stopAfter, null, 0, 0);
-    }
-
-    // Same as above, but lets a ray pass up to allowedCornerSkips thin corner clips.
-    public static int countOccluding(GameWorld world, double ex, double ey, double ez, double tx, double ty, double tz, int stopAfter, int allowedCornerSkips) {
-        return countOccluding(world, null, ex, ey, ez, tx, ty, tz, stopAfter, null, 0, allowedCornerSkips);
-    }
-
     // The same walk over made-up terrain (self-checks).
     public static int countOccluding(Solids solids, double ex, double ey, double ez, double tx, double ty, double tz, int stopAfter, int allowedCornerSkips) {
         return countOccluding(null, solids, ex, ey, ez, tx, ty, tz, stopAfter, null, 0, allowedCornerSkips);
     }
 
     // Fastest safe variant for the engine: direct chunk reads, safe on any thread.
-    public static int countOccludingAuto(GameWorld world, double ex, double ey, double ez, double tx, double ty, double tz, int stopAfter, CellVisitor visitor, int gridSize, int allowedCornerSkips, boolean packetThread) {
+    public static int countOccludingAuto(GameWorld world, double ex, double ey, double ez, double tx, double ty, double tz, int stopAfter, CellVisitor visitor, int gridSize, int allowedCornerSkips) {
         return countOccluding(world, null, ex, ey, ez, tx, ty, tz, stopAfter, visitor, gridSize, allowedCornerSkips);
     }
 

@@ -37,6 +37,9 @@ public final class SurfaceHeights {
 
         // Whether a block holds a fluid.
         boolean fluid(int x, int y, int z);
+
+        // Whether the MOTION_BLOCKING_NO_LEAVES height map counts a block.
+        boolean countsAsSurface(int x, int y, int z);
     }
 
     private static final Map<UUID, TestChunk> TEST_CHUNKS = new ConcurrentHashMap<>();
@@ -396,13 +399,18 @@ public final class SurfaceHeights {
             }
         }
 
-        // Resolves a height-map surface to real terrain: through vegetation first, then through fluid or an ice cap to the floor.
+        // Resolves a height-map surface to real terrain: through cover first, then through fluid or an ice cap to the floor.
         static int adjustSurface(Object chunk, GameWorld world, int x, int z, int surfaceY) {
-            return adjustForFluids(chunk, world, x, z, adjustForVegetation(chunk, world, x, z, surfaceY));
+            return adjustForFluids(chunk, world, x, z, adjustForCover(chunk, world, x, z, surfaceY));
         }
 
-        // Replaces a wood or foliage surface with the ground below, so trees leave no fake-stone pillar.
-        private static int adjustForVegetation(Object chunk, GameWorld world, int x, int z, int surfaceY) {
+        // What a surface is looked through to the ground below: wood and leaves, so trees leave no fake-stone pillar, and see-through
+        // blocks (bars, panes), so what stands under a cage or a pane roof - the fire and crystal on an End pillar - is not taken for
+        // underground and hidden, while it is in plain view and its light shines out through them.
+        private static final int COVER = BlockStates.VEGETATION | BlockStates.SEE_THROUGH;
+
+        // Replaces a surface of cover with the ground below.
+        private static int adjustForCover(Object chunk, GameWorld world, int x, int z, int surfaceY) {
             if (chunk == null) {
                 return surfaceY;
             }
@@ -411,7 +419,7 @@ public final class SurfaceHeights {
                 if (surfaceY < minY || surfaceY >= world.getMaxHeight()) {
                     return surfaceY;
                 }
-                if ((flagsAt(chunk, x, surfaceY, z) & BlockStates.VEGETATION) == 0) {
+                if ((flagsAt(chunk, x, surfaceY, z) & COVER) == 0) {
                     return surfaceY;
                 }
                 for (int y = surfaceY - 1; y >= minY; y--) {
@@ -420,7 +428,8 @@ public final class SurfaceHeights {
                         // Unknown state: keep the height-map answer.
                         return surfaceY;
                     }
-                    if ((flags & (BlockStates.VEGETATION | BlockStates.AIR)) != 0) {
+                    // Below the cover the height map's own rule again: what it does not count (fire, a torch) is looked past.
+                    if ((flags & (COVER | BlockStates.AIR)) != 0 || !countsAsSurface(chunk, x, y, z)) {
                         continue;
                     }
                     return y;
@@ -560,6 +569,16 @@ public final class SurfaceHeights {
                 return test.flags(x, y, z);
             }
             return BlockStates.flagsOf(stateAt(chunk, x, y, z));
+        }
+
+        // Whether the MOTION_BLOCKING_NO_LEAVES height map counts a block: it blocks motion or holds fluid, and is no leaf.
+        private static boolean countsAsSurface(Object chunk, int x, int y, int z) {
+            if (chunk instanceof TestChunk test) {
+                return test.countsAsSurface(x, y, z);
+            }
+            Predicate<Object> predicate = SURFACE_PREDICATE;
+            Object state = predicate == null ? null : stateAt(chunk, x, y, z);
+            return state == null || predicate.test(state);
         }
 
         // Whether the block can be read at all (a block with no flags is still a known block).

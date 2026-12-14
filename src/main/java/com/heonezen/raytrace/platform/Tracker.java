@@ -1,5 +1,7 @@
 package com.heonezen.raytrace.platform;
 
+import it.unimi.dsi.fastutil.ints.Int2ObjectMap;
+
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodType;
 import java.util.Map;
@@ -50,7 +52,9 @@ public final class Tracker {
             Object source = (Object) CHUNK_SOURCE.invokeExact(level);
             Object chunkMap = (Object) CHUNK_MAP_OF.invokeExact(source);
             Object entities = (Object) ENTITY_MAP.invokeExact(chunkMap);
-            Object tracked = entities instanceof Map<?, ?> map ? map.get(Game.entityId(entity)) : null;
+            int entityId = Game.entityId(entity);
+            // The game keeps an Int2ObjectMap: looked up by the primitive id, with no boxed key.
+            Object tracked = entities instanceof Int2ObjectMap<?> byId ? byId.get(entityId) : entities instanceof Map<?, ?> map ? map.get(entityId) : null;
             if (tracked == null) {
                 return "the entity is not tracked";
             }

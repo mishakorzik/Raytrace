@@ -40,6 +40,19 @@ class PlatformTest {
     }
 
     @Test
+    void panesAndBarsAreSeeThroughButDoorsAreNot() {
+        assertTrue(has("GLASS_PANE", BlockStates.SEE_THROUGH));
+        assertTrue(has("RED_STAINED_GLASS_PANE", BlockStates.SEE_THROUGH));
+        assertTrue(has("IRON_BARS", BlockStates.SEE_THROUGH));
+        assertTrue(has("WAXED_OXIDIZED_COPPER_BARS", BlockStates.SEE_THROUGH));
+        assertTrue(!has("OAK_DOOR", BlockStates.SEE_THROUGH));
+        assertTrue(!has("IRON_TRAPDOOR", BlockStates.SEE_THROUGH));
+        // A full glass block never blocked a sight line: it does not occlude, so it needs no flag.
+        assertTrue(!has("GLASS", BlockStates.SEE_THROUGH));
+        assertTrue(!has("STONE", BlockStates.SEE_THROUGH));
+    }
+
+    @Test
     void registryIdsBecomeMaterialNames() {
         assertEquals("DEEPSLATE_DIAMOND_ORE", BlockStates.materialName("minecraft:deepslate_diamond_ore"));
         assertEquals("ZINC_ORE", BlockStates.materialName("create:zinc_ore"));

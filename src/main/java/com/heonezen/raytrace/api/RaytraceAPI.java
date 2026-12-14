@@ -6,8 +6,8 @@ import com.heonezen.raytrace.platform.Game;
 import com.heonezen.raytrace.platform.GameWorld;
 
 // Public API for other mods. Players, entities and levels are the game's own objects (ServerPlayer, Entity, ServerLevel), passed as
-// Object so this works the same on every game version. Reads are thread-safe; forceRevealBlock and resetPlayer must run on the
-// server's main thread.
+// Object so this works the same on every game version. Every method may be called from any thread: reads answer at once, and
+// forceRevealBlock and resetPlayer run at once on the server's main thread or are handed to it from any other.
 public final class RaytraceAPI {
 
     private static volatile RaytraceAPI instance;
@@ -40,9 +40,13 @@ public final class RaytraceAPI {
     // NullPointerException from inside the engine.
     private static Object player(Object viewer) {
         if (!Game.isServerPlayer(viewer)) {
-            throw new IllegalArgumentException("viewer must be a ServerPlayer, got " + (viewer == null ? "null" : viewer.getClass().getName()));
+            throw new IllegalArgumentException("viewer must be a ServerPlayer, got " + typeOf(viewer));
         }
         return viewer;
+    }
+
+    private static String typeOf(Object value) {
+        return value == null ? "null" : value.getClass().getName();
     }
 
     // Whether this viewer (a ServerPlayer) is exempt (spectator or raytrace.bypass; the permission is re-read every 2 s).
@@ -50,39 +54,55 @@ public final class RaytraceAPI {
         return engine.isBypassedCached(player(player));
     }
 
-    // Whether the block at the given coordinates currently shows real data to this viewer, i.e. its terrain cell has been earned.
+    // Whether this viewer's client has the real block at these coordinates right now: true in a world without terrain masking, above
+    // the masked terrain, in a cell the viewer has earned, and for an exempt viewer; false where the client is sent a fake block.
     public boolean isBlockVisible(Object viewer, int x, int y, int z) {
         return engine.isBlockVisible(player(viewer), x, y, z);
     }
 
-    // Whether the block at the given coordinates is currently masked for this viewer.
+    // Whether the block at the given coordinates is currently masked (sent as a fake block) for this viewer.
     public boolean isBlockHidden(Object viewer, int x, int y, int z) {
         return !isBlockVisible(viewer, x, y, z);
     }
 
-    // Whether this entity (an Entity) is currently withheld from this viewer.
+    // Whether this entity (an Entity) is currently withheld from this viewer. False for null.
     public boolean isEntityHidden(Object viewer, Object entity) {
-        return entity != null && engine.isEntityIdHidden(player(viewer), Game.entityId(entity));
+        Object player = player(viewer);
+        if (entity == null) {
+            return false;
+        }
+        if (!Game.isEntity(entity)) {
+            throw new IllegalArgumentException("entity must be an Entity, got " + typeOf(entity));
+        }
+        return engine.isEntityIdHidden(player, Game.entityId(entity));
     }
 
-    // Whether this entity is currently visible to this viewer.
+    // Whether Raytrace lets this viewer have this entity (whether the server tracks it for them is the server's own business).
+    // False for null.
     public boolean isEntityVisible(Object viewer, Object entity) {
         return entity != null && !isEntityHidden(viewer, entity);
     }
 
-    // Whether the protection is enabled in this level (a ServerLevel).
+    // Whether the protection is enabled in this level (a ServerLevel). False for null.
     public boolean isWorldProtected(Object level) {
-        GameWorld world = GameWorld.of(level);
-        return world != null && config.worldSettings(world).enabled();
+        if (level == null) {
+            return false;
+        }
+        if (!GameWorld.isServerLevel(level)) {
+            throw new IllegalArgumentException("level must be a ServerLevel, got " + typeOf(level));
+        }
+        return config.worldSettings(GameWorld.of(level)).enabled();
     }
 
-    // Reveals the cell containing this block to this viewer now. Main thread.
+    // Reveals the cell containing this block to this viewer: at once on the main thread, on its next turn from any other.
     public void forceRevealBlock(Object viewer, int x, int y, int z) {
-        engine.forceRevealBlock(player(viewer), x, y, z);
+        Object player = player(viewer);
+        Game.runOnMainThread(() -> engine.forceRevealBlock(player, x, y, z));
     }
 
-    // Re-evaluates everything for this viewer, as on teleport. Main thread.
+    // Re-evaluates everything for this viewer, as on a teleport: at once on the main thread, on its next turn from any other.
     public void resetPlayer(Object player) {
-        engine.resetPlayer(player(player));
+        Object checked = player(player);
+        Game.runOnMainThread(() -> engine.resetPlayer(checked));
     }
 }

@@ -133,6 +133,9 @@ public final class WorldSettings {
     public String fakeBlockFor(int y) {
         int[] tops = bandTops;
         String[] blocks = bandBlocks;
+        if (blocks.length == 0) {
+            return null;
+        }
         String result = blocks[blocks.length - 1];
         for (int i = 0; i < tops.length; i++) {
             if (y < tops[i]) {

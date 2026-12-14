@@ -33,11 +33,21 @@ public final class Permissions {
 
     private Permissions() {}
 
-    // NeoForge's permission API: PermissionAPI.getPermission(ServerPlayer, PermissionNode<Boolean>, PermissionDynamicContext[]).
+    // The loader's permission API: PermissionAPI.getPermission(ServerPlayer, PermissionNode<Boolean>, PermissionDynamicContext[]).
     private static final class Api {
-        static final Class<?> API = load("net.neoforged.neoforge.server.permission.PermissionAPI");
+        static final String ROOT = root();
+        static final Class<?> API = ROOT == null ? null : load(ROOT + ".PermissionAPI");
         static final Method GET = get();
         static final Object NO_CONTEXT = contexts();
+
+        private static String root() {
+            for (String candidate : new String[]{"net.neoforged.neoforge.server.permission"}) {
+                if (load(candidate + ".PermissionAPI") != null) {
+                    return candidate;
+                }
+            }
+            return null;
+        }
 
         private static Class<?> load(String name) {
             try {
@@ -62,7 +72,7 @@ public final class Permissions {
         }
 
         private static Object contexts() {
-            Class<?> key = load("net.neoforged.neoforge.server.permission.nodes.PermissionDynamicContextKey");
+            Class<?> key = ROOT == null ? null : load(ROOT + ".nodes.PermissionDynamicContextKey");
             return key == null ? null : Array.newInstance(key, 0);
         }
 
@@ -70,11 +80,11 @@ public final class Permissions {
         // below then decides for the commands.
         static Object node(String name) {
             try {
-                Class<?> nodeClass = load("net.neoforged.neoforge.server.permission.nodes.PermissionNode");
-                Class<?> typeClass = load("net.neoforged.neoforge.server.permission.nodes.PermissionType");
-                Class<?> typesClass = load("net.neoforged.neoforge.server.permission.nodes.PermissionTypes");
-                Class<?> resolverClass = load("net.neoforged.neoforge.server.permission.nodes.PermissionNode$PermissionResolver");
-                Class<?> keyClass = load("net.neoforged.neoforge.server.permission.nodes.PermissionDynamicContextKey");
+                Class<?> nodeClass = load(ROOT + ".nodes.PermissionNode");
+                Class<?> typeClass = load(ROOT + ".nodes.PermissionType");
+                Class<?> typesClass = load(ROOT + ".nodes.PermissionTypes");
+                Class<?> resolverClass = load(ROOT + ".nodes.PermissionNode$PermissionResolver");
+                Class<?> keyClass = load(ROOT + ".nodes.PermissionDynamicContextKey");
                 if (nodeClass == null || typeClass == null || typesClass == null || resolverClass == null || keyClass == null) {
                     return null;
                 }
@@ -114,7 +124,7 @@ public final class Permissions {
         Object admin = Api.node("admin");
         Object bypass = Api.node("bypass");
         if (admin == null || bypass == null) {
-            nodeProblem = "the permission nodes could not be made on this NeoForge version";
+            nodeProblem = "the permission nodes could not be made on this loader";
             return nodeProblem;
         }
         try {
@@ -198,7 +208,12 @@ public final class Permissions {
         if (source == null) {
             return false;
         }
+        // getPlayer() since 1.19; on 1.18.2 the source's entity, when it is a player.
         Object player = NativeProtocol.invokeIfPresent(source, "getPlayer");
+        if (player == null) {
+            Object entity = NativeProtocol.invokeIfPresent(source, "getEntity");
+            player = Game.isServerPlayer(entity) ? entity : null;
+        }
         if (player != null && Boolean.TRUE.equals(Api.check(player, adminNode))) {
             return true;
         }
@@ -233,7 +248,7 @@ public final class Permissions {
         if (nodeProblem != null) {
             return "operator level " + ADMIN_LEVEL + " (" + nodeProblem + ")";
         }
-        return "operator level " + ADMIN_LEVEL + " (LuckPerms or another permissions mod adds " + ADMIN + " / " + BYPASS + ")";
+        return ADMIN + " / " + BYPASS + " through the permission API, operator level " + ADMIN_LEVEL + " otherwise";
     }
 
     // Why the operator check cannot be made, or null.

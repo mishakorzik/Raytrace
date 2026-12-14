@@ -95,6 +95,18 @@ public final class RayMathSelfTest {
         double[] stair = {0.0, 0.0, 0.0, 1.0, 0.5, 1.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0};
         check("a line through the stair notch passes", hits(stair, 5.0, 64.75, 10.25, 15.0, 64.75, 10.25), 0);
         check("a line through the stair step is blocked", hits(stair, 5.0, 64.75, 10.75, 15.0, 64.75, 10.75), 1);
+        // Glass panes and bars are drawn see-through, so they hide nothing; doors and trapdoors are drawn solid.
+        check("a glass pane is see-through", BlockStates.isSeeThroughName("GLASS_PANE") ? 1 : 0, 1);
+        check("a stained glass pane is see-through", BlockStates.isSeeThroughName("LIME_STAINED_GLASS_PANE") ? 1 : 0, 1);
+        check("iron bars are see-through", BlockStates.isSeeThroughName("IRON_BARS") ? 1 : 0, 1);
+        check("a door is not see-through", BlockStates.isSeeThroughName("OAK_DOOR") ? 0 : 1, 1);
+        check("a trapdoor is not see-through", BlockStates.isSeeThroughName("IRON_TRAPDOOR") ? 0 : 1, 1);
+        if (BlockStates.ready()) {
+            Object pane = BlockStates.defaultState("glass_pane");
+            check("the server's glass pane is see-through", pane != null && BlockStates.has(pane, BlockStates.SEE_THROUGH) ? 1 : 0, 1);
+            Object door = BlockStates.defaultState("oak_door");
+            check("the server's door is not see-through", door != null && !BlockStates.has(door, BlockStates.SEE_THROUGH) ? 1 : 0, 1);
+        }
     }
 
     private static int hits(double[] boxes, double sx, double sy, double sz, double tx, double ty, double tz) {
@@ -140,20 +152,6 @@ public final class RayMathSelfTest {
         check("a stone block state is not sensitive", NmsBlockReader.isSensitiveBlockState(stoneState) ? 0 : 1, 1);
     }
 
-    // Stand-alone entry point: prints the checks and exits non-zero if any of them failed.
-    public static void main(String[] args) {
-        List<Result> results = run();
-        int failures = 0;
-        for (Result result : results) {
-            if (!result.passed()) {
-                failures++;
-            }
-            System.out.println((result.passed() ? "PASS  " : "FAIL  ") + result.name() + (result.detail().isEmpty() ? "" : " -> " + result.detail()));
-        }
-        System.out.println(failures == 0 ? "ALL OK" : (failures + " CHECK(S) FAILED"));
-        System.exit(failures == 0 ? 0 : 1);
-    }
-
     // Checks that trees, mountains, soil and oceans resolve to the expected masking ceilings.
     private void testSurfaceCeiling() {
         section("surface ceiling");
@@ -175,6 +173,14 @@ public final class RayMathSelfTest {
         trunk.fill(60, 64, SurfaceCheck.DIRT);
         trunk.fill(65, 70, SurfaceCheck.LOG);
         check("a tree trunk resolves its surface to the ground", trunk.hardCeiling(settings) == 64 ? 1 : 0, 1);
+
+        // A cage of bars on a pillar with a fire in it (the End's guarded crystals): what is inside is in plain view, so the pillar top,
+        // under the fire the height map does not count, is the surface.
+        SurfaceCheck cage = new SurfaceCheck();
+        cage.fill(60, 90, SurfaceCheck.STONE);
+        cage.fill(91, 91, SurfaceCheck.FIRE);
+        cage.fill(95, 95, SurfaceCheck.BARS);
+        check("a cage of bars resolves its surface to the ground inside it", cage.hardCeiling(new WorldSettings(true, List.of(new LayerBand(128, "minecraft:end_stone")), true, true, 2)) == 90 ? 1 : 0, 1);
 
         // Bare stone mountain in range: stone is no soil, so no real band is kept on top.
         WorldSettings deep = new WorldSettings(true, List.of(new LayerBand(128, "minecraft:stone"), new LayerBand(0, "minecraft:deepslate")), true, true, 8);

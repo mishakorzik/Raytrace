@@ -64,6 +64,11 @@ public final class GameWorld {
         return previous != null ? previous : created;
     }
 
+    // Whether this is a server level: the API refuses anything else instead of registering it as a world.
+    public static boolean isServerLevel(Object level) {
+        return level != null && Levels.SERVER_LEVEL != null && Levels.SERVER_LEVEL.isInstance(level);
+    }
+
     // Forgets every level (the server stopped).
     public static void clear() {
         WORLDS.clear();
@@ -128,11 +133,6 @@ public final class GameWorld {
             return null;
         }
         return Chunks.fullChunk(map, chunkX, chunkZ);
-    }
-
-    // Whether the chunk is loaded and fully generated.
-    public boolean isChunkLoaded(int chunkX, int chunkZ) {
-        return chunkAt(chunkX, chunkZ) != null;
     }
 
     // The chunk at these coordinates, loaded or generated if need be. Main thread only.

@@ -38,6 +38,15 @@ class RaytraceConfigTest {
     }
 
     @Test
+    void notANumberAndInfinityFallBackToTheDefault() {
+        List<String> messages = new ArrayList<>();
+        RaytraceConfig config = parse(messages, "worlds:\n  world:\n    surface-buffer: .nan\ngrids:\n  blocks:\n    size: .inf\n");
+        assertEquals(4, config.worldSettings("world").surfaceBuffer(), ".nan must not round to 0");
+        assertEquals(8, config.blockGrid().size(), ".inf must not clamp to the maximum");
+        assertEquals(2, messages.size(), "each one is reported: " + messages);
+    }
+
+    @Test
     void codeDefaultsMatchTheBundledFile() {
         List<String> messages = new ArrayList<>();
         RaytraceConfig[] fromFile = new RaytraceConfig[1];

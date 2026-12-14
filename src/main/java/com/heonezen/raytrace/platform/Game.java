@@ -40,13 +40,11 @@ public final class Game {
         static final MethodHandle LEVELS = Handles.getter(SERVER, OBJ_TO_OBJ, "getAllLevels");
         static final MethodHandle OVERWORLD = Handles.getter(SERVER, OBJ_TO_OBJ, "overworld");
         static final MethodHandle SAME_THREAD = Handles.getter(SERVER, OBJ_TO_BOOL, "isSameThread");
-        static final MethodHandle RUNNING = Handles.getter(SERVER, OBJ_TO_BOOL, "isRunning");
         static final MethodHandle REGISTRY_ACCESS = Handles.getter(SERVER, OBJ_TO_OBJ, "registryAccess");
         static final MethodHandle EXECUTE = Handles.virtual(SERVER, MethodType.methodType(void.class, Object.class, Runnable.class), new Class<?>[]{Runnable.class}, "execute");
         static final MethodHandle PLAYERS = Handles.getter(PLAYER_LIST, OBJ_TO_OBJ, "getPlayers");
         static final MethodHandle VIEW_DISTANCE = Handles.getter(PLAYER_LIST, OBJ_TO_INT, "getViewDistance");
         static final MethodHandle BY_NAME = Handles.virtual(PLAYER_LIST, MethodType.methodType(Object.class, Object.class, String.class), new Class<?>[]{String.class}, "getPlayerByName");
-        static final MethodHandle BY_UUID = Handles.virtual(PLAYER_LIST, MethodType.methodType(Object.class, Object.class, UUID.class), new Class<?>[]{UUID.class}, "getPlayer");
     }
 
     // Why the server itself cannot be reached, or null.
@@ -81,18 +79,6 @@ public final class Game {
         }
         try {
             return (Object) Servers.BY_NAME.invokeExact((Object) Servers.PLAYER_LIST_OF.invokeExact(current), name);
-        } catch (Throwable throwable) {
-            return null;
-        }
-    }
-
-    public static Object playerByUuid(UUID uuid) {
-        Object current = server;
-        if (current == null || Servers.BY_UUID == null || uuid == null) {
-            return null;
-        }
-        try {
-            return (Object) Servers.BY_UUID.invokeExact((Object) Servers.PLAYER_LIST_OF.invokeExact(current), uuid);
         } catch (Throwable throwable) {
             return null;
         }
@@ -155,18 +141,6 @@ public final class Game {
         }
     }
 
-    public static boolean isRunning() {
-        Object current = server;
-        if (current == null || Servers.RUNNING == null) {
-            return false;
-        }
-        try {
-            return (boolean) Servers.RUNNING.invokeExact(current);
-        } catch (Throwable throwable) {
-            return false;
-        }
-    }
-
     // Runs on the main thread: at once when called there, otherwise queued. False when no server takes it.
     public static boolean execute(Runnable task) {
         Object current = server;
@@ -208,10 +182,8 @@ public final class Game {
         static final MethodHandle EYE_Y = Handles.getter(ENTITY, OBJ_TO_DOUBLE, "getEyeY");
         static final MethodHandle YAW = Handles.getter(ENTITY, OBJ_TO_FLOAT, "getYRot");
         static final MethodHandle PITCH = Handles.getter(ENTITY, OBJ_TO_FLOAT, "getXRot");
-        static final MethodHandle EYE_HEIGHT = Handles.getter(ENTITY, OBJ_TO_FLOAT, "getEyeHeight");
         static final MethodHandle VEHICLE = Handles.getter(ENTITY, OBJ_TO_OBJ, "getVehicle");
         static final MethodHandle PASSENGERS = Handles.getter(ENTITY, OBJ_TO_OBJ, "getPassengers");
-        static final MethodHandle REMOVED = Handles.getter(ENTITY, OBJ_TO_BOOL, "isRemoved");
         static final MethodHandle NAME = Handles.getter(ENTITY, OBJ_TO_OBJ, "getScoreboardName");
         // level() since 1.20, getLevel() before; the field as a last resort.
         static final MethodHandle LEVEL = level();
@@ -237,6 +209,12 @@ public final class Game {
         static final MethodHandle CONNECTED = Handles.getter(CONNECTION, OBJ_TO_BOOL, "isConnected");
     }
 
+    // Whether the game runs on SRG member names that could not be translated (m_19879_ instead of getId): the entity class is there,
+    // its accessors are not.
+    public static boolean srgNames() {
+        return Entities.ENTITY != null && Entities.ID == null;
+    }
+
     // Why players cannot be read, or null.
     public static String playerProblem() {
         if (Entities.ENTITY == null || Entities.SERVER_PLAYER == null) {
@@ -251,12 +229,21 @@ public final class Game {
         return null;
     }
 
+    public static boolean isServerPlayer(Object value) {
+        return value != null && Entities.SERVER_PLAYER != null && Entities.SERVER_PLAYER.isInstance(value);
+    }
+
     public static boolean isEntity(Object value) {
         return value != null && Entities.ENTITY != null && Entities.ENTITY.isInstance(value);
     }
 
-    public static boolean isServerPlayer(Object value) {
-        return value != null && Entities.SERVER_PLAYER != null && Entities.SERVER_PLAYER.isInstance(value);
+    // Runs a task on the server's main thread: at once when called there, otherwise queued. False when no server takes it.
+    public static boolean runOnMainThread(Runnable task) {
+        if (isMainThread()) {
+            task.run();
+            return true;
+        }
+        return execute(task);
     }
 
     public static int entityId(Object entity) {
@@ -323,14 +310,6 @@ public final class Game {
         }
     }
 
-    public static double eyeHeight(Object entity) {
-        try {
-            return (float) Entities.EYE_HEIGHT.invokeExact(entity);
-        } catch (Throwable throwable) {
-            return 1.62;
-        }
-    }
-
     // The level an entity is in. A plain field read underneath: safe on any thread.
     public static Object level(Object entity) {
         try {
@@ -360,17 +339,6 @@ public final class Game {
             return value instanceof List<?> list ? list : Collections.emptyList();
         } catch (Throwable throwable) {
             return Collections.emptyList();
-        }
-    }
-
-    public static boolean isRemoved(Object entity) {
-        if (Entities.REMOVED == null) {
-            return false;
-        }
-        try {
-            return (boolean) Entities.REMOVED.invokeExact(entity);
-        } catch (Throwable throwable) {
-            return false;
         }
     }
 

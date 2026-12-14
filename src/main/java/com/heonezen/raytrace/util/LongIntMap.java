@@ -54,12 +54,13 @@ public final class LongIntMap {
         if (size == 0) {
             return;
         }
-        Arrays.fill(used, false);
-        size = 0;
-        // A one-off huge scan must not pin a huge table for the rest of the session.
+        // A one-off huge scan must not pin a huge table for the rest of the session (a fresh one needs no clearing either).
         if (keys.length > 65_536) {
             allocate(1024);
+            return;
         }
+        Arrays.fill(used, false);
+        size = 0;
     }
     private static int hash(long key) {
         long h = key * 0x9E3779B97F4A7C15L;
