@@ -195,6 +195,7 @@ public final class RaytraceMod implements DedicatedServerModInitializer {
         report.check("entity types", surveyed > 0 ? null : "no entity type could be classified", "entities are recognised only by their server class, spawns may show for a moment");
         report.check("chunk masking support", created.chunkMaskingProblem(), "the terrain is sent unmasked; mobs, players and effects are still hidden");
         report.check("chunk resend", ChunkPackets.problem(), "after /raytrace reload chunks keep their old mask until the players move");
+        report.check("light resend", ChunkPackets.lightProblem(), "terrain that turns real keeps the dark light of its mask until the server sends light there again");
         report.check("block-change packets", created.blockUpdateSupportProblem(), "hidden block changes are dropped, and visible changes bundled with them may be missed until the next chunk update");
         report.check("positional effects", created.effectPositionSupportProblem(), "sounds, particles, explosions and block events may reveal hidden activity");
         report.check("entity spawn filter", NativeProtocol.entitySpawnSupportProblem(), "a hidden entity may be visible for a moment before the scan removes it");
@@ -204,6 +205,24 @@ public final class RaytraceMod implements DedicatedServerModInitializer {
         report.check("packet bundles", created.bundleSupportProblem(), "spawns inside bundles may be visible for a moment");
         report.check("command replies", Messages.problem(), "/raytrace answers nothing");
         report.check("permissions", Permissions.problem(), "/raytrace is refused to everyone");
+        // Entities farther than this are never checked; vanilla tracks players up to 128 blocks.
+        report.check("entity radius", loaded.entityGrid().scanRadiusBlocks() < 128
+                ? "grids.entities.scan-radius-blocks (" + (int) loaded.entityGrid().scanRadiusBlocks() + ") is below the vanilla tracking range (128)"
+                : null, "entities farther away are never hidden");
+        // A top band at or below a world's floor masks nothing there.
+        String bandProblem = null;
+        for (Object level : Game.levels()) {
+            GameWorld levelWorld = GameWorld.of(level);
+            if (levelWorld == null) {
+                continue;
+            }
+            WorldSettings levelSettings = loaded.worldSettings(levelWorld);
+            if (levelSettings.terrainMaskingEnabled() && levelSettings.maskCeilingY() <= levelWorld.getMinHeight()) {
+                bandProblem = "the highest below-y (" + levelSettings.maskCeilingY() + ") is at or below the floor of " + levelWorld.getName() + " (" + levelWorld.getMinHeight() + ")";
+                break;
+            }
+        }
+        report.check("layer bands", bandProblem, "nothing is masked in that world");
         synchronized (eventProblems) {
             for (String problem : eventProblems) {
                 report.check("Fabric API event", problem, "that part of the protection reacts only on the next scan");
@@ -246,6 +265,8 @@ public final class RaytraceMod implements DedicatedServerModInitializer {
         }
         Tasks.clear();
         Placements.clear();
+        GameWorld.clear();
+        Game.setServer(null);
     }
 
     private void onTickStart() {

@@ -1,10 +1,13 @@
 package com.heonezen.raytrace.util;
 
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
 import java.util.function.Predicate;
 
 // A long -> object map for any number of readers and few writers: reads take no lock and allocate nothing (no boxed key, no
 // node), writes are serialised. Open addressing; a removed entry leaves its key behind with no value until the next rebuild, so a
-// reader racing a writer only ever sees a missing or a whole value. Values must be safely constructed (final fields).
+// reader racing a writer only ever sees a missing or a whole value. Every slot is published with release stores and read with
+// acquire loads, so a reader that finds a key also sees the value written before it, fully constructed, on every CPU.
 public final class ConcurrentLongMap<V> {
 
     // A key and value visitor.
@@ -15,6 +18,9 @@ public final class ConcurrentLongMap<V> {
 
     // The key no slot can hold: it marks an empty slot. A real entry under it lives in its own field.
     private static final long EMPTY = Long.MIN_VALUE;
+
+    private static final VarHandle KEYS = MethodHandles.arrayElementVarHandle(long[].class);
+    private static final VarHandle VALUES = MethodHandles.arrayElementVarHandle(Object[].class);
 
     private static final class Table {
         final long[] keys;
@@ -50,9 +56,9 @@ public final class ConcurrentLongMap<V> {
         int mask = t.mask;
         int index = slot(key, mask);
         while (true) {
-            long found = keys[index];
+            long found = (long) KEYS.getAcquire(keys, index);
             if (found == key) {
-                return (V) t.values[index];
+                return (V) VALUES.getAcquire(t.values, index);
             }
             if (found == EMPTY) {
                 return null;
@@ -89,7 +95,7 @@ public final class ConcurrentLongMap<V> {
             long found = t.keys[index];
             if (found == key) {
                 Object previous = t.values[index];
-                t.values[index] = value;
+                VALUES.setRelease(t.values, index, value);
                 if (previous == null) {
                     size++;
                 }
@@ -106,8 +112,8 @@ public final class ConcurrentLongMap<V> {
             return null;
         }
         // The value first: a reader that sees the key then finds either nothing yet or the whole value.
-        t.values[index] = value;
-        t.keys[index] = key;
+        VALUES.setRelease(t.values, index, value);
+        KEYS.setRelease(t.keys, index, key);
         occupied++;
         size++;
         return null;
@@ -130,7 +136,7 @@ public final class ConcurrentLongMap<V> {
             if (found == key) {
                 Object previous = t.values[index];
                 if (previous != null) {
-                    t.values[index] = null;
+                    VALUES.setRelease(t.values, index, null);
                     size--;
                 }
                 return (V) previous;
@@ -163,7 +169,7 @@ public final class ConcurrentLongMap<V> {
         for (int i = 0; i < t.keys.length; i++) {
             Object value = t.values[i];
             if (value != null && filter.test((V) value)) {
-                t.values[i] = null;
+                VALUES.setRelease(t.values, i, null);
                 size--;
                 removed++;
             }
@@ -180,9 +186,12 @@ public final class ConcurrentLongMap<V> {
         }
         Table t = table;
         for (int i = 0; i < t.keys.length; i++) {
-            Object value = t.values[i];
-            long key = t.keys[i];
-            if (value != null && key != EMPTY) {
+            long key = (long) KEYS.getAcquire(t.keys, i);
+            if (key == EMPTY) {
+                continue;
+            }
+            Object value = VALUES.getAcquire(t.values, i);
+            if (value != null) {
                 visitor.visit(key, (V) value);
             }
         }
@@ -214,6 +223,7 @@ public final class ConcurrentLongMap<V> {
             }
         }
         occupied = count;
+        // The volatile write publishes the whole new table to readers.
         table = fresh;
     }
 }

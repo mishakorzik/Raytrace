@@ -8,7 +8,7 @@ plugins {
 }
 
 group = "com.heonezen"
-version = "1.0.5"
+version = "1.0.6"
 
 // One jar for Minecraft 1.18 - 26.x: compiled for Java 17 (what 1.18 - 1.20.4 run on, see options.release below) and against no
 // Minecraft version at all. Every game class is reached by name at runtime, so nothing here depends on one game version.
@@ -19,7 +19,7 @@ repositories {
     maven("https://libraries.minecraft.net/") { name = "Minecraft libraries" }
 }
 
-val shade: Configuration by configurations.creating
+val shade: Configuration = configurations.create("shade")
 
 dependencies {
     // All of these ship with Fabric or the game itself: compiled against, never bundled.
@@ -50,12 +50,14 @@ tasks.withType<JavaCompile>().configureEach {
 }
 
 val buildStamp: String = ZonedDateTime.now(ZoneOffset.UTC).format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm"))
+// Captured while configuring: the resource expansion runs at execution time, where reading Task.project is deprecated.
+val modVersion: String = project.version.toString()
 
 tasks.processResources {
-    inputs.property("version", project.version)
+    inputs.property("version", modVersion)
     inputs.property("built", buildStamp)
     filesMatching(listOf("fabric.mod.json", "raytrace/build.properties")) {
-        expand("version" to project.version, "built" to buildStamp)
+        expand("version" to modVersion, "built" to buildStamp)
     }
 }
 
@@ -74,8 +76,8 @@ tasks.shadowJar {
     archiveClassifier.set("")
     configurations = listOf(shade)
     relocate("org.yaml.snakeyaml", "com.heonezen.raytrace.lib.snakeyaml")
+    from("LICENSE") { rename { "LICENSE_Raytrace" } }
     exclude("META-INF/maven/**", "META-INF/versions/**", "module-info.class", "META-INF/*.SF", "META-INF/*.DSA", "META-INF/*.RSA")
-    from("../LICENSE") { rename { "LICENSE_Raytrace" } }
     manifest {
         attributes(
             "Implementation-Title" to "Raytrace",

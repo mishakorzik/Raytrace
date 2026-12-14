@@ -447,25 +447,25 @@ public final class MappingTable {
             for (String[] query : queries) {
                 String className = query[0];
                 String member = query[1];
-            for (ClassInfo info : mojang.values()) {
-                if (!info.named.equals(className) && !(className.endsWith("*") && info.named.startsWith(className.substring(0, className.length() - 1)))) {
-                    continue;
-                }
-                seen.merge("class " + info.named, 1 << v, (a, b) -> a | b);
-                for (Member f : info.fields) {
-                    if (matches(f.name(), member)) {
-                        seen.merge(info.named + " field " + f.descriptor() + " " + f.name(), 1 << v, (a, b) -> a | b);
-                    }
-                }
-                for (Member m : info.methods) {
-                    if (m.name().startsWith("lambda$")) {
+                for (ClassInfo info : mojang.values()) {
+                    if (!info.named.equals(className) && !(className.endsWith("*") && info.named.startsWith(className.substring(0, className.length() - 1)))) {
                         continue;
                     }
-                    if (matches(m.name(), member)) {
-                        seen.merge(info.named + " method " + m.name() + m.descriptor(), 1 << v, (a, b) -> a | b);
+                    seen.merge("class " + info.named, 1 << v, (a, b) -> a | b);
+                    for (Member f : info.fields) {
+                        if (matches(f.name(), member)) {
+                            seen.merge(info.named + " field " + f.descriptor() + " " + f.name(), 1 << v, (a, b) -> a | b);
+                        }
+                    }
+                    for (Member m : info.methods) {
+                        if (m.name().startsWith("lambda$")) {
+                            continue;
+                        }
+                        if (matches(m.name(), member)) {
+                            seen.merge(info.named + " method " + m.name() + m.descriptor(), 1 << v, (a, b) -> a | b);
+                        }
                     }
                 }
-            }
             }
         }
         for (Map.Entry<String, Integer> entry : seen.entrySet()) {

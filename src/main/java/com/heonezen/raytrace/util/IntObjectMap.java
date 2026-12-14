@@ -1,6 +1,7 @@
 package com.heonezen.raytrace.util;
 
 import java.util.Arrays;
+import java.util.function.Consumer;
 import java.util.function.Predicate;
 
 public final class IntObjectMap<V> {
@@ -101,6 +102,17 @@ public final class IntObjectMap<V> {
             }
         }
         return removed;
+    }
+
+    // Hands every value to the action; the action must not add or remove entries.
+    @SuppressWarnings("unchecked")
+    public void forEachValue(Consumer<? super V> action) {
+        Object[] current = values;
+        for (Object value : current) {
+            if (value != null) {
+                action.accept((V) value);
+            }
+        }
     }
 
     public void clear() {

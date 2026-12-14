@@ -154,6 +154,7 @@ def run_once(work, mod, version, port, keep, results):
     commands_sent = None
     why_lines = []
     reloaded = False
+    exited = {}
     with open(log_path, "w", encoding="utf-8") as log:
         while True:
             try:
@@ -227,6 +228,18 @@ def run_once(work, mod, version, port, keep, results):
                     command(WALK_WALL_DOWN)
                 elif walk_line.startswith("RESULT "):
                     walk_result = json.loads(walk_line[7:])
+            # A client that ended without its RESULT (a version it cannot speak, a crash) is a result too: waiting for it would only
+            # run into the deadline. Its last lines get a few seconds to arrive first.
+            now = time.time()
+            for name in ("bot", "walker"):
+                client = bot if name == "bot" else walker
+                if client is not None and client.poll() is not None:
+                    exited.setdefault(name, now)
+                    if now - exited[name] > 3:
+                        if name == "bot" and bot_result is None:
+                            bot_result = {"error": "the bot ended without a result (exit code %s)" % client.returncode}
+                        elif name == "walker" and walk_result is None:
+                            walk_result = {"error": "the walker ended without a result (exit code %s)" % client.returncode}
             commands_finished = commands_sent is None or (len(why_lines) >= 2 and reloaded) or time.time() - commands_sent > 10
             e2e_finished = not E2E or (bot_result is not None and commands_finished)
             if checks_done and e2e_finished and (not WALK or walk_result is not None) and stop_at is None:
@@ -293,9 +306,10 @@ E2E_BUILD = [
     "setblock 11 -34 11 minecraft:chest",
     "fill 18 -26 10 20 -24 12 minecraft:air",
     "summon minecraft:pig 19.5 -26 11.5 {NoAI:1b,PersistenceRequired:1b,Silent:1b}",
+    "setblock 20 -24 10 minecraft:glowstone",
     "summon minecraft:pig 11.5 -27 13.5 {NoAI:1b,PersistenceRequired:1b,Silent:1b}",
 ]
-E2E_EXPECTED = {"visibleOre": "diamond_ore", "hiddenOre": "deepslate", "hiddenChest": "deepslate", "deepStone": "deepslate", "roomWall": "stone", "roomFloor": "stone", "roomPig": True, "pocketPig": False,
+E2E_EXPECTED = {"visibleOre": "diamond_ore", "hiddenOre": "deepslate", "hiddenChest": "deepslate", "deepStone": "deepslate", "roomWall": "stone", "roomFloor": "stone", "roomPig": True, "pocketPig": False, "pocketLight": 0,
                 # The tunnel: the pig comes once the pocket is in view, and goes once the tunnel is closed again.
                 "tunnelPig": True, "tunnelBlock": "air", "closedPig": False}
 

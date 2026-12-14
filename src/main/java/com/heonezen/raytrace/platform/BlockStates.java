@@ -20,6 +20,8 @@ public final class BlockStates {
     public static final int VEGETATION = 1 << 2;
     public static final int AIR = 1 << 3;
     public static final int FLUID = 1 << 4;
+    // Thin blocks the client draws see-through (glass panes, iron and copper bars): they never hide what is behind them.
+    public static final int SEE_THROUGH = 1 << 5;
     // Set on every classified state, so a state with no other flag still reads as known.
     private static final int KNOWN = 1 << 7;
 
@@ -27,7 +29,7 @@ public final class BlockStates {
     // By name: trial spawners, vaults, decorated pots and suspicious blocks do not exist on every version.
     static final Set<String> SENSITIVE_NAMES = Set.of("ANCIENT_DEBRIS", "CHEST", "TRAPPED_CHEST", "BARREL", "ENDER_CHEST", "HOPPER", "DISPENSER", "DROPPER", "FURNACE", "BLAST_FURNACE", "SMOKER", "BREWING_STAND", "BEACON", "ENCHANTING_TABLE", "SPAWNER", "TRIAL_SPAWNER", "VAULT", "DECORATED_POT", "SUSPICIOUS_SAND", "SUSPICIOUS_GRAVEL", "DRAGON_EGG", "RAW_IRON_BLOCK", "RAW_COPPER_BLOCK", "RAW_GOLD_BLOCK");
     // Surface blocks treated as soil: the walkable layer that stays real under the surface buffer.
-    static final Set<String> SOFT_SURFACE_NAMES = Set.of("DIRT", "GRASS_BLOCK", "PODZOL", "MYCELIUM", "COARSE_DIRT", "ROOTED_DIRT", "MUD", "SAND", "RED_SAND", "GRAVEL", "CLAY", "SNOW", "SNOW_BLOCK", "ICE", "PACKED_ICE", "BLUE_ICE", "MAGMA_BLOCK", "SOUL_SAND", "SOUL_SOIL");
+    static final Set<String> SOFT_SURFACE_NAMES = Set.of("DIRT", "GRASS_BLOCK", "PODZOL", "MYCELIUM", "COARSE_DIRT", "ROOTED_DIRT", "MUD", "SAND", "RED_SAND", "GRAVEL", "CLAY", "SNOW", "SNOW_BLOCK", "POWDER_SNOW", "ICE", "PACKED_ICE", "BLUE_ICE", "MAGMA_BLOCK", "SOUL_SAND", "SOUL_SOIL", "FARMLAND", "DIRT_PATH", "MOSS_BLOCK");
     static final Set<String> WOODY_NAMES = Set.of("BAMBOO", "BAMBOO_BLOCK", "MANGROVE_ROOTS", "MUDDY_MANGROVE_ROOTS", "MUSHROOM_STEM", "CACTUS");
     static final Set<String> AIR_NAMES = Set.of("AIR", "CAVE_AIR", "VOID_AIR");
     static final Set<String> FLUID_NAMES = Set.of("WATER", "LAVA", "BUBBLE_COLUMN");
@@ -140,7 +142,16 @@ public final class BlockStates {
         if (FLUID_NAMES.contains(name)) {
             value |= FLUID;
         }
+        if (isSeeThroughName(name)) {
+            value |= SEE_THROUGH;
+        }
         return value;
+    }
+
+    // Glass panes of every colour ("GLASS_PANE", "RED_STAINED_GLASS_PANE") and bars ("IRON_BARS", "WAXED_COPPER_BARS"). Doors and
+    // trapdoors are partial blocks too, but the client draws them solid, so they keep hiding what is behind them.
+    public static boolean isSeeThroughName(String name) {
+        return name.endsWith("_PANE") || name.endsWith("_BARS");
     }
 
     // The flags of a block state; 0 for null or a state that cannot be classified.
@@ -180,18 +191,6 @@ public final class BlockStates {
 
     public static boolean has(Object state, int flag) {
         return (flagsOf(state) & flag) != 0;
-    }
-
-    // The material-style name of a state's block ("DIAMOND_ORE"), or null.
-    public static String nameOf(Object state) {
-        if (state == null || Access.GET_BLOCK == null) {
-            return null;
-        }
-        try {
-            return NAMES.get((Object) Access.GET_BLOCK.invokeExact(state));
-        } catch (Throwable throwable) {
-            return null;
-        }
     }
 
     // The default state of the block a config value names ("STONE", "stone", "minecraft:stone"), or null.

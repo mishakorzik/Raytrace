@@ -1,14 +1,14 @@
 # Raytrace (Fabric)
 
-Raytrace is a self-contained packet-level anti-ESP and anti-Xray mod for **Fabric servers, Minecraft 1.18 - 26.x**. One jar for
+Raytrace is a self-contained packet-level anti-ESP and anti-Xray mod for **Fabric servers, Minecraft 1.18+**. One jar for
 every version. It does not add blocks, commands for players, or dependencies; it rewrites the packets already sent to each client.
 
 ## What it does
 
 - **Terrain masking.** Blocks below the real surface are replaced in chunk packets with configured fake blocks (stone, deepslate,
   netherrack, end stone). A player earns cells by looking at them: a small ray pattern traces what they can legitimately see and
-  sends the real blocks back for those cells only. The natural surface layer stays real, so beaches, oceans, ice, trees and cave
-  entrances do not turn into a flat stone world. Ores, chests, spawners and other valuable blocks inside that visual surface buffer
+  sends the real blocks back for those cells only. The natural surface layer stays real, so beaches, oceans, ice, trees, cave
+  entrances and what stands in a cage of bars (the End's crystals) do not turn into a flat stone world. Ores, chests, spawners and other valuable blocks inside that visual surface buffer
   are still masked until earned.
 - **Entity hiding.** Mobs, players, minecarts (including chest, hopper, furnace and TNT minecarts), boats, item frames, paintings,
   armor stands and dropped items are hidden when every sampled ray from the eye to their silhouette is blocked by a wall or by
@@ -20,6 +20,9 @@ every version. It does not add blocks, commands for players, or dependencies; it
 - **Effects and sounds.** Particles, block animations and distant sounds whose origin is hidden are dropped. Important sounds
   (explosions, ender dragon, wither, end crystal, portals) are always allowed, and explosions keep their knockback. Hidden chests
   and other block entities have their block-entity data suppressed as well.
+- **Light.** The light of every block the viewer sees as fake is zeroed in the chunk packet and in light updates, so a lit cave or
+  a lava lake behind fake stone does not show up as a bright spot. Terrain that turns real gets its real light with it. The packets
+  are built per player, so nobody else's light changes.
 - **Cross-version packet access.** Server internals are accessed reflectively. A missing lookup disables only that feature instead
   of breaking the connection or the protection.
 
@@ -27,7 +30,7 @@ every version. It does not add blocks, commands for players, or dependencies; it
 
 | Requirement | Version |
 | --- | --- |
-| Minecraft | 1.18 - 26.x |
+| Minecraft | 1.18+ |
 | Fabric Loader | 0.14 or newer |
 | Fabric API | any build for your Minecraft version |
 | Java | what the server itself needs (17 for 1.18 - 1.20.4, 21 for 1.20.5 - 1.21.11, 25 for 26.x) |
@@ -41,7 +44,7 @@ every version. It does not add blocks, commands for players, or dependencies; it
 On start the console shows a few lines with the version and what is protected, and a few seconds later the self-check summary:
 
 ```
-Raytrace 1.0.5 enabled on Minecraft 1.21.1 (intermediary names, built 2026-12-09 14:53)
+Raytrace 1.0.6 enabled on Minecraft 1.21.1 (intermediary names, built 2026-12-10 20:48)
   Worlds: overworld, the_nether, the_end
   Cell size: blocks 8, entities 4
   Permissions: operator level 2 (install a permissions mod such as LuckPerms to use raytrace.admin / raytrace.bypass)
@@ -119,9 +122,9 @@ running, `isAvailable()` says whether it is there.
 ```java
 RaytraceAPI api = RaytraceAPI.get();
 if (api != null && api.isWorldProtected(level)) {
-    boolean hidden = api.isBlockHidden(player, x, y, z);   // is this block fake for this viewer right now?
-    boolean unseen = api.isEntityHidden(player, entity);   // is this entity withheld from this viewer?
-    api.forceRevealBlock(player, x, y, z);                 // main thread only
+    boolean hidden = api.isBlockHidden(player, x, y, z);  // is this block fake for this viewer right now?
+    boolean unseen = api.isEntityHidden(player, entity);  // is this entity withheld from this viewer?
+    api.forceRevealBlock(player, x, y, z);                // any thread: runs on the server thread
 }
 ```
 
@@ -130,18 +133,18 @@ if (api != null && api.isWorldProtected(level)) {
 | `isAvailable()`, `get()` | whether Raytrace is running, and the instance |
 | `isBypassed(player)` | spectator, or `raytrace.bypass` (re-read every 2 s) |
 | `isBlockVisible` / `isBlockHidden` | whether that block is real or fake for this viewer |
-| `isEntityVisible` / `isEntityHidden` | whether that entity is currently sent to this viewer |
+| `isEntityVisible` / `isEntityHidden` | whether Raytrace withholds that entity from this viewer |
 | `isWorldProtected(level)` | whether the protection is on in that level |
-| `forceRevealBlock(player, x, y, z)` | reveal that cell to this viewer now (that player's thread) |
-| `resetPlayer(player)` | re-evaluate everything for this viewer, as on a teleport (that player's thread) |
+| `forceRevealBlock(player, x, y, z)` | reveal that cell to this viewer (at once on that player's thread, handed to it from any other) |
+| `resetPlayer(player)` | re-evaluate everything for this viewer, as on a teleport (on that player's thread, like `forceRevealBlock`) |
 
-Reads are thread-safe.
+Every method may be called from any thread: the reads answer at once, and the two writes run on the player's thread.
 
 Game objects are passed as `Object`, because the mod compiles against no Minecraft version - pass a `ServerPlayer`, an `Entity`
 or a `ServerLevel`. A wrong object is rejected with an `IllegalArgumentException` naming the type it got.
 
 To compile against it, put the mod jar on your compile classpath as `compileOnly`; at runtime both mods share one class loader, so
-nothing has to be bundled. Declare `"depends": {"raytrace": ">=1.0.5"}` in your `fabric.mod.json` so it loads first.
+nothing has to be bundled. Declare `"depends": {"raytrace": ">=1.0.6"}` in your `fabric.mod.json` so it loads first.
 
 ## How the mask is built
 
@@ -180,7 +183,7 @@ are re-introduced through the server's own entity tracker, and teleports are see
 - Scans have a time budget per player (`max-scan-micros`) and a shared one for all players per tick and server thread
   (`max-scan-micros-per-tick`), for terrain and for entities alike; a scan that runs out resumes where it stopped. After a few
   refinement passes nothing runs while the player stands still.
-- Entity verdicts are reused while nothing moved; the entity list is filtered while it is collected; entity data is read through
+- Entity verdicts are reused while nothing moved and no block next to their sight line changed; the entity list is filtered while it is collected; entity data is read through
   method handles.
 - Revealed terrain is built from server block states, and blocks that already match the fake block are not sent. Cells are pruned
   per chunk column instead of by scanning every earned cell.
@@ -198,7 +201,14 @@ are re-introduced through the server's own entity tracker, and teleports are see
 ```
 ./gradlew build  # the mod: build/libs/Raytrace-Fabric-<version>.jar, plus the unit tests
 python tools/servertest.py <workDir> build/libs/Raytrace-Fabric-<version>.jar 1.18 1.20.1 1.21.11 26.3 --parallel 4
+python tools/e2e/mobs.py [--join | --light | --view | --end] <serverDir> <minecraftVersion> <port> <java> -Xmx2G -jar fabric-server-launch.jar
 ```
 
 `servertest.py` sets up real Fabric servers (Fabric API from Modrinth), starts each with the right Java and reports Raytrace's
 self-checks. `RAYTRACE_SERVER_JARS=<dir>` (holding `<version>/server.jar`) saves the launcher downloading the game again.
+
+`tools/e2e/mobs.py` puts a real client (mineflayer) on a server `servertest.py --keep` left: mobs hidden behind walls that
+come and go, moved while hidden, rejoins, respawns and a sealed cave are compared with what the server has, `--join` checks that a
+player joining into loaded chunks gets neither the real terrain nor a hidden mob, `--light` that a lit cave and a dug-out
+shaft get their real light once they turn real, `--view` that every block in view of a dug-out chunk of natural terrain is real
+(a spectator bot, exempt from the mask, gives the truth), and `--end` that the End's caged crystals are shown as they are. The server must use port `<port>`.

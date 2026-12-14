@@ -1208,27 +1208,39 @@ public final class NativeProtocol {
             }
             Object chunkData = get(packet, "chunkData");
             byte[] buffer = (byte[]) get(chunkData, "buffer");
-            byte[] masked = maskChunkBuffer(format, buffer, factory, sectionCount, minY, ceilings, oreCeilings, fakeStateFor, chunkX, chunkZ, visible, sensitiveState);
+            // The light is a bonus: a version that names it differently must never stop the blocks from being masked. The copy owns
+            // its arrays, so clearing light for this player never changes the packet every other player gets.
+            Object lightCopy = null;
+            byte[][] skyLayers = null;
+            byte[][] blockLayers = null;
+            try {
+                Object light = get(packet, "lightData");
+                if (light != null) {
+                    lightCopy = copyLight(light, chunkX, chunkZ);
+                    if (lightCopy != null) {
+                        skyLayers = lightLayers(lightCopy, "skyYMask", "skyUpdates", sectionCount);
+                        blockLayers = lightLayers(lightCopy, "blockYMask", "blockUpdates", sectionCount);
+                    } else if (LIGHT_COPY_FAILED.compareAndSet(false, true)) {
+                        com.heonezen.raytrace.platform.Log.warning("Raytrace could not copy light data on this version: the light of fake blocks is not masked (blocks still are).");
+                    }
+                }
+            } catch (Throwable noLight) {
+                lightCopy = null;
+            }
+            byte[] masked = maskChunkBuffer(format, buffer, factory, sectionCount, minY, ceilings, oreCeilings, fakeStateFor, chunkX, chunkZ, visible, sensitiveState, skyLayers, blockLayers);
             if (masked == null) {
                 return null;
             }
             List<Object> blockEntities = filteredBlockEntities(chunkData, oreCeilings != null ? oreCeilings : ceilings, chunkX, chunkZ, visible);
-            Object copy = copyChunkPacket(packet, chunkData, masked, blockEntities);
-            if (copy != null) {
-                return copy;
-            }
-            set(chunkData, "buffer", masked);
-            if (blockEntities != null) {
-                set(chunkData, "blockEntitiesData", blockEntities);
-            }
-            return packet;
+            return copyChunkPacket(packet, chunkData, masked, blockEntities, lightCopy);
         } catch (Throwable throwable) {
             return null;
         }
     }
 
-    // A private copy of the chunk packet carrying the masked data, or null if it cannot be built.
-    private static Object copyChunkPacket(Object packet, Object chunkData, byte[] masked, List<Object> blockEntities) {
+    // A private copy of the chunk packet carrying the masked data, or null if it cannot be built. The shared original is never
+    // changed: a packet that cannot be copied is left alone and the caller sends it unmasked (and says so).
+    private static Object copyChunkPacket(Object packet, Object chunkData, byte[] masked, List<Object> blockEntities, Object lightCopy) {
         try {
             Object dataCopy = blockEntities != null
                     ? copyWith(chunkData.getClass(), chunkData, new String[]{"buffer", "blockEntitiesData"}, new Object[]{masked, blockEntities})
@@ -1237,9 +1249,172 @@ public final class NativeProtocol {
                 return null;
             }
             // The packet itself is a record on 26.x: copyWith rebuilds it through its canonical constructor.
-            return copyWith(packet.getClass(), packet, new String[]{"chunkData"}, new Object[]{dataCopy});
+            return lightCopy != null
+                    ? copyWith(packet.getClass(), packet, new String[]{"chunkData", "lightData"}, new Object[]{dataCopy, lightCopy})
+                    : copyWith(packet.getClass(), packet, new String[]{"chunkData"}, new Object[]{dataCopy});
         } catch (Throwable throwable) {
             return null;
+        }
+    }
+
+    private static final java.util.concurrent.atomic.AtomicBoolean LIGHT_COPY_FAILED = new java.util.concurrent.atomic.AtomicBoolean();
+
+    // A per-player copy of a light update with the light of every block the viewer sees as fake zeroed. The packet the server
+    // built is shared by every player tracking the chunk, so it must never be changed in place.
+    public static Object maskLightUpdate(Object packet, int chunkX, int chunkZ, int minY, int[] ceilings, BlockVisibility visible) {
+        try {
+            Object light = get(packet, "lightData");
+            if (light == null) {
+                return null;
+            }
+            Object copy = copyLight(light, chunkX, chunkZ);
+            if (copy == null) {
+                // The packet is shared, so it cannot be changed in place: without a copy this version keeps its light updates.
+                if (LIGHT_COPY_FAILED.compareAndSet(false, true)) {
+                    com.heonezen.raytrace.platform.Log.warning("Raytrace could not copy light data on this version: the light of fake blocks is not masked (blocks still are).");
+                }
+                return null;
+            }
+            clearFakeLight(copy, chunkX, chunkZ, minY, ceilings, visible);
+            return copyWith(packet.getClass(), packet, new String[]{"lightData"}, new Object[]{copy});
+        } catch (Throwable throwable) {
+            return null;
+        }
+    }
+
+    // Whether a light update carries no light: every section it names is dark (or has no light stored) in both layers.
+    public static boolean carriesNoLight(Object packet) {
+        try {
+            Object light = get(packet, "lightData");
+            return light != null && get(light, "skyUpdates") instanceof java.util.List<?> sky && sky.isEmpty()
+                    && get(light, "blockUpdates") instanceof java.util.List<?> block && block.isEmpty();
+        } catch (RuntimeException unreadable) {
+            return false;
+        }
+    }
+
+    // A light data this player owns: every array cloned, so clearing light never touches the shared packet. A record or a plain
+    // class is copied field by field; a version whose light data cannot be copied that way is written out and read back.
+    static Object copyLight(Object light, int chunkX, int chunkZ) {
+        try {
+            Object skyList = get(light, "skyUpdates");
+            Object blockList = get(light, "blockUpdates");
+            if (skyList instanceof java.util.List<?> sky && blockList instanceof java.util.List<?> block) {
+                Object copy = copyWith(light.getClass(), light, new String[]{"skyUpdates", "blockUpdates"}, new Object[]{cloneAll(sky), cloneAll(block)});
+                if (copy != null) {
+                    return copy;
+                }
+            }
+        } catch (RuntimeException ignored) {
+            // The wire format below.
+        }
+        return roundTripLight(light, chunkX, chunkZ);
+    }
+
+    private static java.util.List<byte[]> cloneAll(java.util.List<?> updates) {
+        java.util.List<byte[]> copy = new java.util.ArrayList<>(updates.size());
+        for (Object value : updates) {
+            copy.add(value instanceof byte[] data ? data.clone() : null);
+        }
+        return copy;
+    }
+
+    // Writes the light data out and reads it back: the result owns its masks and arrays, so it can be changed freely.
+    private static Object roundTripLight(Object light, int chunkX, int chunkZ) {
+        try {
+            // By its Mojang name through the name table: the class is renamed on the versions that need one.
+            Class<?> bufferType = Mappings.forName("net.minecraft.network.FriendlyByteBuf");
+            Object buffer = bufferType.getConstructor(ByteBuf.class).newInstance(Unpooled.buffer());
+            Mappings.method(light.getClass(), "write", bufferType).invoke(light, buffer);
+            return light.getClass().getConstructor(bufferType, int.class, int.class).newInstance(buffer, chunkX, chunkZ);
+        } catch (Throwable throwable) {
+            return null;
+        }
+    }
+
+    // Light data covers one section more than the blocks at either end: bit i of a light mask is block section i - 1, because the
+    // game's light sections start one below the world (LevelLightEngine.getMinLightSection() is the lowest block section minus one).
+    public static final int LIGHT_SECTION_OFFSET = 1;
+
+    // Zeroes the light of every block this viewer sees as fake, in the copy's own arrays.
+    private static void clearFakeLight(Object light, int chunkX, int chunkZ, int minY, int[] ceilings, BlockVisibility visible) {
+        clearLayer(light, "skyYMask", "skyUpdates", chunkX, chunkZ, minY, ceilings, visible);
+        clearLayer(light, "blockYMask", "blockUpdates", chunkX, chunkZ, minY, ceilings, visible);
+    }
+
+    static void clearLayer(Object light, String maskName, String listName, int chunkX, int chunkZ, int minY, int[] ceilings, BlockVisibility visible) {
+        Object maskValue;
+        Object listValue;
+        try {
+            maskValue = get(light, maskName);
+            listValue = get(light, listName);
+        } catch (RuntimeException missing) {
+            // This version names the layer differently: nothing to clear.
+            return;
+        }
+        if (!(maskValue instanceof java.util.BitSet mask) || !(listValue instanceof java.util.List<?> updates)) {
+            return;
+        }
+        int baseX = chunkX << 4;
+        int baseZ = chunkZ << 4;
+        int position = 0;
+        for (int lightSection = mask.nextSetBit(0); lightSection >= 0 && position < updates.size(); lightSection = mask.nextSetBit(lightSection + 1)) {
+            Object value = updates.get(position++);
+            int section = lightSection - LIGHT_SECTION_OFFSET;
+            // The section below the world holds no block, so nothing there is fake; the one above it lies over every ceiling.
+            if (section < 0 || !(value instanceof byte[] data)) {
+                continue;
+            }
+            int baseY = minY + section * 16;
+            for (int x = 0; x < 16; x++) {
+                for (int z = 0; z < 16; z++) {
+                    int top = Math.min(ceilings[x * 16 + z], baseY + 16);
+                    for (int y = baseY; y < top; y++) {
+                        if (visible != null && visible.isVisible(baseX + x, y, baseZ + z)) {
+                            continue;
+                        }
+                        clearLight(data, x, y - baseY, z);
+                    }
+                }
+            }
+        }
+    }
+
+    // The light arrays of one layer, indexed by block section (0 is the world's lowest), or null when the packet carries none.
+    static byte[][] lightLayers(Object light, String maskName, String listName, int sectionCount) {
+        if (light == null) {
+            return null;
+        }
+        Object maskValue = get(light, maskName);
+        Object listValue = get(light, listName);
+        if (!(maskValue instanceof java.util.BitSet mask) || !(listValue instanceof java.util.List<?> updates)) {
+            return null;
+        }
+        byte[][] layers = new byte[sectionCount][];
+        int position = 0;
+        for (int lightSection = mask.nextSetBit(0); lightSection >= 0 && position < updates.size(); lightSection = mask.nextSetBit(lightSection + 1)) {
+            int section = lightSection - LIGHT_SECTION_OFFSET;
+            if (section >= 0 && section < sectionCount && updates.get(position) instanceof byte[] data) {
+                layers[section] = data;
+            }
+            position++;
+        }
+        return layers;
+    }
+
+    private static byte[] layer(byte[][] layers, int section) {
+        return layers != null && section < layers.length ? layers[section] : null;
+    }
+
+    // One block's light, as a nibble of the section's 2048-byte layer: y * 256 + z * 16 + x.
+    static void clearLight(byte[] layer, int x, int y, int z) {
+        if (layer == null) {
+            return;
+        }
+        int index = (y << 8) | (z << 4) | x;
+        int at = index >> 1;
+        if (at >= 0 && at < layer.length) {
+            layer[at] &= (index & 1) == 0 ? (byte) 0xF0 : (byte) 0x0F;
         }
     }
 
@@ -1433,10 +1608,15 @@ public final class NativeProtocol {
         if (format == null || (format.requiresFactory && factory == null) || buffer == null) {
             return null;
         }
-        return maskChunkBuffer(format, buffer, factory, sectionCount, minY, ceilings, oreCeilings, fakeStateFor, chunkX, chunkZ, visible, sensitiveState);
+        return maskChunkBuffer(format, buffer, factory, sectionCount, minY, ceilings, oreCeilings, fakeStateFor, chunkX, chunkZ, visible, sensitiveState, null, null);
     }
 
-    private static byte[] maskChunkBuffer(ChunkFormat format, byte[] buffer, Object factory, int sectionCount, int minY, int[] ceilings, int[] oreCeilings, java.util.function.IntFunction<Object> fakeStateFor, int chunkX, int chunkZ, BlockVisibility visible, java.util.function.Predicate<Object> sensitiveState) {
+    // Per-thread scratch for the per-column cutoffs of one chunk: a chunk packet is masked on the player's network thread.
+    private static final ThreadLocal<int[]> MASK_TOP = ThreadLocal.withInitial(() -> new int[256]);
+    private static final ThreadLocal<int[]> ORE_TOP = ThreadLocal.withInitial(() -> new int[256]);
+    private static final ThreadLocal<Object[]> FAKE_BY_Y = ThreadLocal.withInitial(() -> new Object[16]);
+
+    private static byte[] maskChunkBuffer(ChunkFormat format, byte[] buffer, Object factory, int sectionCount, int minY, int[] ceilings, int[] oreCeilings, java.util.function.IntFunction<Object> fakeStateFor, int chunkX, int chunkZ, BlockVisibility visible, java.util.function.Predicate<Object> sensitiveState, byte[][] skyLayers, byte[][] blockLayers) {
         Object in;
         Object out;
         ByteBuf target = Unpooled.buffer(buffer.length + 64);
@@ -1450,9 +1630,9 @@ public final class NativeProtocol {
             target.release();
             return null;
         }
-        int[] maskTop = new int[256];
-        int[] oreTop = new int[256];
-        Object[] fakeByY = new Object[16];
+        int[] maskTop = MASK_TOP.get();
+        int[] oreTop = ORE_TOP.get();
+        Object[] fakeByY = FAKE_BY_Y.get();
         int maskedTop = Integer.MIN_VALUE;
         for (int index = 0; index < 256; index++) {
             maskedTop = Math.max(maskedTop, oreCeilings == null ? ceilings[index] : Math.max(ceilings[index], oreCeilings[index]));
@@ -1500,6 +1680,12 @@ public final class NativeProtocol {
                     Object states = format.states(chunkSection);
                     // The single-value shortcut needs no earned blocks in this section.
                     if (fullyMasked && (visible == null || !anyVisible(visible, baseX, baseY, baseZ))) {
+                        if (skyLayers != null && section < skyLayers.length && skyLayers[section] != null) {
+                            java.util.Arrays.fill(skyLayers[section], (byte) 0);
+                        }
+                        if (blockLayers != null && section < blockLayers.length && blockLayers[section] != null) {
+                            java.util.Arrays.fill(blockLayers[section], (byte) 0);
+                        }
                         Object fake = fakeByY[0];
                         if (fake != null && fake == fakeByY[15]) {
                             // The whole section is one fake block: encode a single-value container.
@@ -1507,11 +1693,11 @@ public final class NativeProtocol {
                             set(chunkSection, "states", single);
                             format.recalc(chunkSection);
                         } else {
-                            maskBlocks(format, states, maskTop, oreTop, baseY, baseX, baseZ, fakeByY, visible, sensitiveState);
+                            maskBlocks(format, states, maskTop, oreTop, baseY, baseX, baseZ, fakeByY, visible, sensitiveState, layer(skyLayers, section), layer(blockLayers, section));
                             format.recalc(chunkSection);
                         }
                     } else {
-                        maskBlocks(format, states, maskTop, oreTop, baseY, baseX, baseZ, fakeByY, visible, sensitiveState);
+                        maskBlocks(format, states, maskTop, oreTop, baseY, baseX, baseZ, fakeByY, visible, sensitiveState, layer(skyLayers, section), layer(blockLayers, section));
                         format.recalc(chunkSection);
                     }
                 }
@@ -1544,7 +1730,7 @@ public final class NativeProtocol {
     }
 
     // Replaces each block below its column's ceiling with the fake block unless the viewer has already earned it.
-    private static void maskBlocks(ChunkFormat format, Object states, int[] maskTop, int[] oreTop, int baseY, int baseX, int baseZ, Object[] fakeByY, BlockVisibility visible, java.util.function.Predicate<Object> sensitiveState) throws Throwable {
+    private static void maskBlocks(ChunkFormat format, Object states, int[] maskTop, int[] oreTop, int baseY, int baseX, int baseZ, Object[] fakeByY, BlockVisibility visible, java.util.function.Predicate<Object> sensitiveState, byte[] skyLayer, byte[] blockLayer) throws Throwable {
         for (int x = 0; x < 16; x++) {
             for (int z = 0; z < 16; z++) {
                 int index = x * 16 + z;
@@ -1557,6 +1743,9 @@ public final class NativeProtocol {
                     if (fake == null) {
                         continue;
                     }
+                    // The block turns fake, so its light goes too: a lit cave behind fake stone is a cave a client can find.
+                    clearLight(skyLayer, x, worldY - baseY, z);
+                    clearLight(blockLayer, x, worldY - baseY, z);
                     if (format.getAndSetHandle != null) {
                         Object ignored = (Object) format.getAndSetHandle.invokeExact(states, x, worldY - baseY, z, fake);
                     } else {
