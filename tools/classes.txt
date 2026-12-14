@@ -1,0 +1,55 @@
+# The server classes Raytrace reaches by name, for the 1.18 - 1.21.11 name table (see MappingTable.java).
+# "a.b." keeps a package and everything under it, "a.b.*" only the classes of that package, "a.b.C" one class and its nested classes.
+
+# Packets, the connection and the buffers the chunk masking reads and writes.
+net.minecraft.network.protocol.
+net.minecraft.network.Connection
+net.minecraft.network.FriendlyByteBuf
+net.minecraft.network.RegistryFriendlyByteBuf
+net.minecraft.network.PacketListener
+net.minecraft.network.chat.Component
+net.minecraft.network.chat.MutableComponent
+net.minecraft.network.chat.Style
+net.minecraft.ChatFormatting
+
+# The server, its players, levels, chunk map and entity tracker.
+net.minecraft.server.MinecraftServer
+net.minecraft.server.dedicated.DedicatedServer
+net.minecraft.server.level.
+net.minecraft.server.network.*
+net.minecraft.server.players.PlayerList
+net.minecraft.server.permissions.
+net.minecraft.util.thread.*
+net.minecraft.commands.CommandSourceStack
+net.minecraft.commands.SharedSuggestionProvider
+net.minecraft.commands.Commands
+
+# Positions, registries, keys and sounds.
+net.minecraft.core.
+net.minecraft.resources.
+net.minecraft.sounds.
+net.minecraft.util.StringRepresentable
+
+# Geometry, hit results and the locator bar.
+net.minecraft.world.phys.
+net.minecraft.world.waypoints.
+net.minecraft.world.InteractionResult
+net.minecraft.world.InteractionHand
+
+# Entities: every class, so the hiding categories can walk any entity's class names.
+net.minecraft.world.entity.
+
+# Levels, chunks, block states and the height maps.
+net.minecraft.world.level.*
+net.minecraft.world.level.chunk.
+net.minecraft.world.level.entity.
+net.minecraft.world.level.block.Block
+net.minecraft.world.level.block.Blocks
+net.minecraft.world.level.block.state.
+net.minecraft.world.level.block.entity.BlockEntity
+net.minecraft.world.level.levelgen.Heightmap
+net.minecraft.world.level.material.FluidState
+net.minecraft.world.level.lighting.LevelLightEngine
+net.minecraft.world.level.storage.LevelData
+net.minecraft.world.level.storage.WritableLevelData
+net.minecraft.world.level.biome.Biome

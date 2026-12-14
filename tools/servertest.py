@@ -7,7 +7,7 @@ A version is a Forge one: 1.20.6-50.2.15. For every version it prepares <workDir
 version needs, waits for the line that ends Raytrace's self-checks and stops the server. The result per version is the self-check
 summary plus every warning or error Raytrace logged.
 
-Needs JDK 21 and 25; set JAVA21 / JAVA25 to their java executables if they are not on PATH.
+Needs JDK 17, 21 and 25; set JAVA17 / JAVA21 / JAVA25 to their java executables if they are not on PATH.
 """
 import os
 import re
@@ -20,17 +20,26 @@ import urllib.request
 USER_AGENT = "raytrace-servertest/1.0"
 FORGE = "https://maven.minecraftforge.net/net/minecraftforge/forge"
 JAVA = {
+    17: os.environ.get("JAVA17", "java"),
     21: os.environ.get("JAVA21", "java"),
     25: os.environ.get("JAVA25", "java"),
 }
 PRINT_LOCK = threading.Lock()
+# A server that has not reached the self-check summary after this long is killed, so one hung server cannot hang the run.
+START_LIMIT_SECONDS = 900
+# Downloads (the game, its libraries) trust what Windows trusts, as a proxy or antivirus may sign HTTPS itself.
+TRUST = ["-Djavax.net.ssl.trustStoreType=Windows-ROOT"] if os.name == "nt" else []
 
 
 def java_major(version):
-    """The Java a Forge line needs: 26.x runs on 25, everything from 1.20.6 on 21."""
+    """The Java a Forge line needs: 26.x runs on 25, 1.20.5 and newer on 21, 1.18.2 - 1.20.4 on 17."""
     minecraft = version.split("-")[0]
     parts = [int(p) for p in re.findall(r"\d+", minecraft)]
-    return 25 if parts[0] >= 26 else 21
+    if parts[0] >= 26:
+        return 25
+    if parts[0] == 1 and (parts[1] > 20 or (parts[1] == 20 and len(parts) > 2 and parts[2] >= 5)):
+        return 21
+    return 17
 
 
 def fetch(url, target):
@@ -39,7 +48,7 @@ def fetch(url, target):
         shutil.copyfileobj(response, out)
 
 
-def prepare(work, mod_jar, version):
+def prepare(work, mod_jar, version, port):
     """Installs the server and drops the mod in. Returns the directory, or raises."""
     directory = os.path.join(work, version)
     if os.path.isdir(directory):
@@ -47,15 +56,16 @@ def prepare(work, mod_jar, version):
     os.makedirs(os.path.join(directory, "mods"))
     installer = os.path.join(directory, "installer.jar")
     fetch(FORGE + "/" + version + "/forge-" + version + "-installer.jar", installer)
-    install = subprocess.run([JAVA[21], "-jar", installer, "--installServer"], cwd=directory,
-                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=900)
+    install = subprocess.run([JAVA[21]] + TRUST + ["-jar", installer, "--installServer"], cwd=directory,
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace", timeout=900)
     if install.returncode != 0:
         raise RuntimeError("installer failed:\n" + install.stdout[-2000:])
     os.remove(installer)
     with open(os.path.join(directory, "eula.txt"), "w") as eula:
         eula.write("eula=true\n")
     with open(os.path.join(directory, "server.properties"), "w") as properties:
-        properties.write("online-mode=false\nview-distance=4\nsimulation-distance=4\nmax-players=5\nspawn-protection=0\n")
+        # A port of its own: servers run in parallel.
+        properties.write("online-mode=false\nserver-port=%d\nview-distance=4\nsimulation-distance=4\nmax-players=5\nspawn-protection=0\n" % port)
     with open(os.path.join(directory, "user_jvm_args.txt"), "w") as args:
         args.write("-Xmx2G\n")
     shutil.copy(mod_jar, os.path.join(directory, "mods"))
@@ -65,11 +75,15 @@ def prepare(work, mod_jar, version):
 def run(directory, version, timeout):
     """Starts the server, waits for the self-check summary, stops it. Returns the Raytrace lines and any problem."""
     java = JAVA[java_major(version)]
-    arguments = os.path.join("libraries", "net", "minecraftforge", "forge", version, "unix_args.txt")
-    process = subprocess.Popen([java, "@user_jvm_args.txt", "@" + arguments, "nogui"], cwd=directory,
-                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    # The installer writes both; the unix one separates its module path with ':', which Java on Windows does not read.
+    arguments = os.path.join("libraries", "net", "minecraftforge", "forge", version, "win_args.txt" if os.name == "nt" else "unix_args.txt")
+    process = subprocess.Popen([java] + TRUST + ["@user_jvm_args.txt", "@" + arguments, "nogui"], cwd=directory,
+                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")
     lines, summary, problems = [], None, []
+    watchdog = threading.Timer(START_LIMIT_SECONDS, process.kill)
+    watchdog.start()
     try:
+        # Read to the end: a server that cannot write its shutdown log to a full pipe never exits.
         for line in process.stdout:
             plain = line.rstrip()
             if "[Raytrace/]" in plain or "Raytrace self-check" in plain:
@@ -78,9 +92,8 @@ def run(directory, version, timeout):
                     summary = plain
                     process.stdin.write("stop\n")
                     process.stdin.flush()
-            if summary is not None and "Stopping server" in plain:
-                break
     finally:
+        watchdog.cancel()
         try:
             process.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
@@ -132,9 +145,9 @@ def main(argv):
     os.makedirs(work, exist_ok=True)
     failures = []
 
-    def one(version):
+    def one(version, port):
         try:
-            directory = prepare(work, mod_jar, version)
+            directory = prepare(work, mod_jar, version, port)
             lines, summary, problems = run(directory, version, timeout)
             report(version, lines, summary, problems)
             if summary is None or problems:
@@ -147,12 +160,12 @@ def main(argv):
             failures.append(version)
 
     if parallel <= 1:
-        for version in versions:
-            one(version)
+        for index, version in enumerate(versions):
+            one(version, 25600 + index)
     else:
         threads = []
-        for version in versions:
-            thread = threading.Thread(target=one, args=(version,))
+        for index, version in enumerate(versions):
+            thread = threading.Thread(target=one, args=(version, 25600 + index))
             thread.start()
             threads.append(thread)
             while len([t for t in threads if t.is_alive()]) >= parallel:

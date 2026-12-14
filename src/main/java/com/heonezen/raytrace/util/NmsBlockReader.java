@@ -40,8 +40,10 @@ public final class NmsBlockReader {
     private static final boolean SHAPES_AVAILABLE;
     private static final String SHAPE_FAILURE;
 
-    // Per block state: its boxes (double[]), a VoxelShape, or Boolean.FALSE when the shape never matters.
+    // Per block state: its boxes (double[]), a VoxelShape, SEE_THROUGH, or Boolean.FALSE when the shape never matters.
     private static final ConcurrentHashMap<Object, Object> SHAPE_CACHE = new ConcurrentHashMap<>();
+    // The cache's answer for a block the client draws see-through (glass panes, bars): it never blocks a sight line.
+    private static final Object SEE_THROUGH = new Object();
 
     static {
         Class<?> chunkAccess = Handles.type("net.minecraft.world.level.chunk.ChunkAccess");
@@ -318,11 +320,6 @@ public final class NmsBlockReader {
         return false;
     }
 
-    // The material-style name of a block state ("DIAMOND_ORE"), or null.
-    public static String materialOf(Object state) {
-        return BlockStates.nameOf(state);
-    }
-
     // Blocks that reveal something valuable when seen through a wall: ores, containers, spawners and similar block entities.
     public static boolean isSensitiveBlockState(Object state) {
         // Null means unknown; masking unknown states is the safe choice.
@@ -364,19 +361,23 @@ public final class NmsBlockReader {
             // Air, the commonest answer by far: no occlusion or shape lookup.
             return false;
         }
-        boolean base = occludes(state);
         if (!SHAPES_AVAILABLE) {
-            return base;
+            return occludes(state);
         }
         Object shape = SHAPE_CACHE.get(state);
         if (shape == null) {
-            shape = resolveShape(chunk, state, worldX, worldY, worldZ);
-            SHAPE_CACHE.putIfAbsent(state, shape);
-            shape = SHAPE_CACHE.get(state);
+            // Never null: resolveShape answers Boolean.FALSE when the shape does not matter or cannot be read.
+            Object resolved = resolveShape(chunk, state, worldX, worldY, worldZ);
+            Object raced = SHAPE_CACHE.putIfAbsent(state, resolved);
+            shape = raced != null ? raced : resolved;
         }
-        if (shape == null || Boolean.FALSE.equals(shape)) {
+        if (shape == SEE_THROUGH) {
+            // A glass pane or bars: the client draws it see-through, so it hides nothing.
+            return false;
+        }
+        if (Boolean.FALSE.equals(shape)) {
             // Full cube (already covered by canOcclude()), empty, transparent, or shape lookup failed: keep the coarse verdict.
-            return base;
+            return occludes(state);
         }
         if (shape instanceof double[] boxes) {
             return segmentHitsBoxes(boxes, worldX, worldY, worldZ, ex, ey, ez, tx, ty, tz);
@@ -392,11 +393,14 @@ public final class NmsBlockReader {
             }
             return hit != null;
         } catch (Throwable throwable) {
-            return base;
+            return occludes(state);
         }
     }
 
     private static Object resolveShape(Object chunk, Object state, int worldX, int worldY, int worldZ) {
+        if (BlockStates.has(state, BlockStates.SEE_THROUGH)) {
+            return SEE_THROUGH;
+        }
         try {
             Object pos = BLOCK_POS_CTOR.newInstance(worldX, worldY, worldZ);
             Object shape = GET_SHAPE.invoke(state, chunk, pos);

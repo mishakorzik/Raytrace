@@ -21,6 +21,8 @@ public final class SurfaceCheck {
         STONE("STONE", true, false, true),
         LOG("OAK_LOG", true, false, true),
         LEAVES("OAK_LEAVES", false, false, false),
+        BARS("IRON_BARS", false, false, true),
+        FIRE("FIRE", false, false, false),
         WATER("WATER", false, true, true),
         ICE("ICE", false, false, true);
 
@@ -44,6 +46,8 @@ public final class SurfaceCheck {
     public static final Block STONE = Block.STONE;
     public static final Block LOG = Block.LOG;
     public static final Block LEAVES = Block.LEAVES;
+    public static final Block BARS = Block.BARS;
+    public static final Block FIRE = Block.FIRE;
     public static final Block WATER = Block.WATER;
     public static final Block ICE = Block.ICE;
 
@@ -98,6 +102,11 @@ public final class SurfaceCheck {
             @Override
             public boolean fluid(int x, int y, int z) {
                 return at(y).fluid;
+            }
+
+            @Override
+            public boolean countsAsSurface(int x, int y, int z) {
+                return at(y).surface;
             }
         });
         try {

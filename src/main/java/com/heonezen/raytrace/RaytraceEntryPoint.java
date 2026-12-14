@@ -32,7 +32,7 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 
-// Packet-level anti-ESP and anti-Xray protection for Forge servers, Minecraft 1.20.6 - 26.3. This class holds the logic; the
+// Packet-level anti-ESP and anti-Xray protection for Forge servers, Minecraft 1.18.2 - 26.3. This class holds the logic; the
 // loader-specific subclass (ForgeEntry) carries the @Mod annotation.
 public class RaytraceEntryPoint {
 
@@ -50,6 +50,11 @@ public class RaytraceEntryPoint {
     private static final String[] TICK = {
             "net.minecraftforge.event.TickEvent$ServerTickEvent"
     };
+    private static final String[] ADDED_TO_LEVEL = {
+            "net.minecraftforge.event.entity.EntityJoinLevelEvent",
+            // 1.18 called the level a world.
+            "net.minecraftforge.event.entity.EntityJoinWorldEvent"
+    };
     private static final String[] LOGIN = {
             "net.minecraftforge.event.entity.player.PlayerEvent$PlayerLoggedInEvent"
     };
@@ -63,10 +68,14 @@ public class RaytraceEntryPoint {
             "net.minecraftforge.event.entity.player.PlayerEvent$PlayerChangedDimensionEvent"
     };
     private static final String[] CHUNK_UNLOAD = {
-            "net.minecraftforge.event.level.ChunkEvent$Unload"
+            "net.minecraftforge.event.level.ChunkEvent$Unload",
+            // 1.18 called the package "world".
+            "net.minecraftforge.event.world.ChunkEvent$Unload"
     };
     private static final String[] BREAK = {
-            "net.minecraftforge.event.level.BlockEvent$BreakEvent"
+            "net.minecraftforge.event.level.BlockEvent$BreakEvent",
+            // 1.18 called the package "world".
+            "net.minecraftforge.event.world.BlockEvent$BreakEvent"
     };
     private static final String[] RIGHT_CLICK = {
             "net.minecraftforge.event.entity.player.PlayerInteractEvent$RightClickBlock"
@@ -99,11 +108,23 @@ public class RaytraceEntryPoint {
             });
         }
         event(tick, "server tick", true);
+        event(LoaderEvents.listen(ADDED_TO_LEVEL, event -> {
+            RaytraceEngine current = engine;
+            if (current == null) {
+                return;
+            }
+            Object entity = NativeProtocol.invokeIfPresent(event, "getEntity");
+            if (Game.isServerPlayer(entity)) {
+                // Up to 1.20.1 a joining player is sent the chunks already loaded around it, and the entities in them, while it is
+                // added to its level - before the login event. The packet handler has to be in place by then.
+                current.onConnectionInit(Game.listener(entity));
+            }
+        }), "player added to a level (up to 1.20.1 a joining player gets the chunks already loaded around it and their entities unfiltered)", false);
         event(LoaderEvents.listen(LOGIN, event -> {
             RaytraceEngine current = engine;
             Object player = NativeProtocol.invokeIfPresent(event, "getEntity");
             if (current != null && Game.isServerPlayer(player)) {
-                // The first chunks of a joining player go out on the next tick, so the packet handler is in place in time.
+                // The packet handler went in when the player was added to its level; this finishes the set-up.
                 current.onJoin(player);
             }
         }), "player join", true);
@@ -194,9 +215,10 @@ public class RaytraceEntryPoint {
         }
         Game.setServer(server);
         if (Game.srgNames()) {
-            // 1.20.1 and older run on SRG member names (m_19879_ instead of getId): nothing here can read them, and
+            // 1.20.4 and older run on SRG member names (m_19879_ instead of getId), and the bundled name table could not translate them:
             // saying so is better than a page of failed lookups.
-            Log.severe("Raytrace: this Minecraft runs on SRG names (1.20.1 and older), which this build does not read. Nothing is protected; use a build for that version.");
+            String why = Mappings.problem();
+            Log.severe("Raytrace: this Minecraft runs on SRG member names that the bundled name table does not cover" + (why == null ? "" : " (" + why + ")") + ". Nothing is protected.");
             return;
         }
         String mappingProblem = Mappings.problem();
@@ -225,6 +247,7 @@ public class RaytraceEntryPoint {
         report.check("entity types", surveyed > 0 ? null : "no entity type could be classified", "entities are recognised only by their server class, spawns may show for a moment");
         report.check("chunk masking support", created.chunkMaskingProblem(), "the terrain is sent unmasked; mobs, players and effects are still hidden");
         report.check("chunk resend", ChunkPackets.problem(), "after /raytrace reload chunks keep their old mask until the players move");
+        report.check("light resend", ChunkPackets.lightProblem(), "terrain that turns real keeps the dark light of its mask until the server sends light there again");
         report.check("block-change packets", created.blockUpdateSupportProblem(), "hidden block changes are dropped, and visible changes bundled with them may be missed until the next chunk update");
         report.check("positional effects", created.effectPositionSupportProblem(), "sounds, particles, explosions and block events may reveal hidden activity");
         report.check("entity spawn filter", NativeProtocol.entitySpawnSupportProblem(), "a hidden entity may be visible for a moment before the scan removes it");
@@ -234,6 +257,24 @@ public class RaytraceEntryPoint {
         report.check("packet bundles", created.bundleSupportProblem(), "spawns inside bundles may be visible for a moment");
         report.check("command replies", Messages.problem(), "/raytrace answers nothing");
         report.check("permissions", Permissions.problem(), "/raytrace is refused to everyone");
+        // Entities farther than this are never checked; vanilla tracks players up to 128 blocks.
+        report.check("entity radius", loaded.entityGrid().scanRadiusBlocks() < 128
+                ? "grids.entities.scan-radius-blocks (" + (int) loaded.entityGrid().scanRadiusBlocks() + ") is below the vanilla tracking range (128)"
+                : null, "entities farther away are never hidden");
+        // A top band at or below a world's floor masks nothing there.
+        String bandProblem = null;
+        for (Object level : Game.levels()) {
+            GameWorld levelWorld = GameWorld.of(level);
+            if (levelWorld == null) {
+                continue;
+            }
+            WorldSettings levelSettings = loaded.worldSettings(levelWorld);
+            if (levelSettings.terrainMaskingEnabled() && levelSettings.maskCeilingY() <= levelWorld.getMinHeight()) {
+                bandProblem = "the highest below-y (" + levelSettings.maskCeilingY() + ") is at or below the floor of " + levelWorld.getName() + " (" + levelWorld.getMinHeight() + ")";
+                break;
+            }
+        }
+        report.check("layer bands", bandProblem, "nothing is masked in that world");
         synchronized (eventProblems) {
             for (String problem : eventProblems) {
                 report.check("Forge event", problem, "that part of the protection reacts only on the next scan");
@@ -277,6 +318,7 @@ public class RaytraceEntryPoint {
         Tasks.clear();
         Placements.clear();
         GameWorld.clear();
+        Game.setServer(null);
     }
 
     private void onTickStart() {

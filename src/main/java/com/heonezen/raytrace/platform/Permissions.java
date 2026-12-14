@@ -208,7 +208,12 @@ public final class Permissions {
         if (source == null) {
             return false;
         }
+        // getPlayer() since 1.19; on 1.18.2 the source's entity, when it is a player.
         Object player = NativeProtocol.invokeIfPresent(source, "getPlayer");
+        if (player == null) {
+            Object entity = NativeProtocol.invokeIfPresent(source, "getEntity");
+            player = Game.isServerPlayer(entity) ? entity : null;
+        }
         if (player != null && Boolean.TRUE.equals(Api.check(player, adminNode))) {
             return true;
         }
@@ -243,7 +248,7 @@ public final class Permissions {
         if (nodeProblem != null) {
             return "operator level " + ADMIN_LEVEL + " (" + nodeProblem + ")";
         }
-        return "operator level " + ADMIN_LEVEL + " (LuckPerms or another permissions mod adds " + ADMIN + " / " + BYPASS + ")";
+        return ADMIN + " / " + BYPASS + " through the permission API, operator level " + ADMIN_LEVEL + " otherwise";
     }
 
     // Why the operator check cannot be made, or null.

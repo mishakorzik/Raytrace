@@ -24,9 +24,9 @@ public final class RaytraceConfig {
 
     private static final int MIN_GRID_SIZE = 1;
     private static final int MAX_BLOCK_GRID_SIZE = 16;
-    private static final int MAX_ENTITY_GRID_SIZE = 9;
+    private static final int MAX_ENTITY_GRID_SIZE = 16;
     private static final int DEFAULT_BLOCK_GRID_SIZE = 8;
-    private static final int DEFAULT_ENTITY_GRID_SIZE = 4;
+    private static final int DEFAULT_ENTITY_GRID_SIZE = 8;
     // Defaults must match the bundled config.yml: a missing key falls back to these, not to the jar's file.
     private static final int DEFAULT_SURFACE_BUFFER = 4;
 
@@ -61,7 +61,7 @@ public final class RaytraceConfig {
     private volatile boolean hideLocatorPositions = true;
     // The grids section as the file has it (the start-up ray coverage check runs with it), or null.
     private volatile YamlSection gridsSection;
-    private volatile GridSettings grids = new GridSettings(new GridSettings.BlockGrid(DEFAULT_BLOCK_GRID_SIZE, 1, 2L, 1.2, 6.0, 4.0, DEFAULT_MAX_STEPS, DEFAULT_TARGET_RAYS, DEFAULT_MAX_REVEALED, DEFAULT_SCAN_MICROS, DEFAULT_SCAN_MICROS_PER_TICK, 1), new GridSettings.EntityGrid(4, 2L, 128.0, 1, DEFAULT_ENTITY_SCAN_MICROS, DEFAULT_ENTITY_SCAN_MICROS_PER_TICK));
+    private volatile GridSettings grids = new GridSettings(new GridSettings.BlockGrid(DEFAULT_BLOCK_GRID_SIZE, 1, 2L, 1.2, 6.0, 4.0, DEFAULT_MAX_STEPS, DEFAULT_TARGET_RAYS, DEFAULT_MAX_REVEALED, DEFAULT_SCAN_MICROS, DEFAULT_SCAN_MICROS_PER_TICK, 1), new GridSettings.EntityGrid(8, 2L, 128.0, 1, DEFAULT_ENTITY_SCAN_MICROS, DEFAULT_ENTITY_SCAN_MICROS_PER_TICK));
 
     // Reads config.yml from this file, writing the bundled default there first when it does not exist.
     public RaytraceConfig(Path file) {
@@ -97,7 +97,12 @@ public final class RaytraceConfig {
                 config = YamlSection.parse(reader);
             }
         } catch (IOException | RuntimeException exception) {
-            Log.severe("config.yml cannot be read: " + exception.getMessage(), exception);
+            // A file that cannot be read or parsed is the user's to fix: its line, not a stack trace. Anything else is a fault here.
+            if (exception instanceof IOException || exception instanceof org.yaml.snakeyaml.error.YAMLException || exception instanceof IllegalArgumentException) {
+                Log.severe(YamlErrors.explain(exception));
+            } else {
+                Log.severe(YamlErrors.explain(exception), exception);
+            }
             if (loaded) {
                 Log.severe("The previous settings stay active.");
                 return false;

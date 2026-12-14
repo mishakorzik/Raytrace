@@ -17,6 +17,6 @@ legitimately see them. Server side only: nothing is needed on the client.
 [[dependencies.raytrace]]
 modId="minecraft"
 mandatory=true
-versionRange="[1.20.2,)"
+versionRange="[1.18.2,)"
 ordering="NONE"
 side="SERVER"
