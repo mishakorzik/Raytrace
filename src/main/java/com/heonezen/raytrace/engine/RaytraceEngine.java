@@ -383,6 +383,10 @@ public final class RaytraceEngine {
     // Reset after a teleport, respawn or world change: the player is already where it went. A different world starts from scratch;
     // a teleport within the world keeps what was earned.
     public void resetPlayer(Object player) {
+        resetPlayer(player, false);
+    }
+
+    public void resetPlayer(Object player, boolean respawn) {
         PlayerState state = states.get(Game.uuid(player));
         if (state == null) {
             return;
@@ -405,7 +409,7 @@ public final class RaytraceEngine {
         double ez = Game.z(player);
         state.updateEye(ex, ey, ez);
         // Apply the new surroundings immediately, before the client can mispredict collision.
-        immediateBubbleReveal(player, state, config.worldSettings(newWorld), newWorld, ex, ey, ez);
+        immediateBubbleReveal(player, state, config.worldSettings(newWorld), newWorld, ex, ey, ez, respawn);
     }
 
     // Full reload after a config change: every player's terrain is re-masked and earned again. Main thread.
@@ -547,9 +551,11 @@ public final class RaytraceEngine {
         if (world == null) {
             return;
         }
-        if (state.takeClientReset()) {
+        boolean clientReset = state.takeClientReset();
+        if (clientReset) {
             // The client dropped its world on the Netty thread: drop the scans' pending cells and verdicts as well.
             state.clearVisibleCells();
+            state.clearPendingBubble();
             state.finishEntityPass();
         }
         // The packet stream decides which world the client is in. Between the player moving on the server and the
@@ -581,6 +587,9 @@ public final class RaytraceEngine {
         }
 
         if (worldSettings.terrainMaskingEnabled()) {
+            if (clientReset) {
+                immediateBubbleReveal(player, state, worldSettings, world, eye.x, eye.y, eye.z, false);
+            }
             // Cheap look-direction pass, skipped while the player neither moves nor turns, then the throttled full scan.
             if (state.shouldRunFocus(eye.x, eye.y, eye.z, eye.yaw, eye.pitch)) {
                 // Never skipped (it is what the player looks at), but its time counts too.
@@ -734,6 +743,10 @@ public final class RaytraceEngine {
 
     // Reveals the player's surroundings immediately, used on join, teleport and respawn before the next scheduled scan.
     private void immediateBubbleReveal(Object player, PlayerState state, WorldSettings worldSettings, GameWorld world, double eyeX, double eyeY, double eyeZ) {
+        immediateBubbleReveal(player, state, worldSettings, world, eyeX, eyeY, eyeZ, false);
+    }
+
+    private void immediateBubbleReveal(Object player, PlayerState state, WorldSettings worldSettings, GameWorld world, double eyeX, double eyeY, double eyeZ, boolean saveForReset) {
         if (!worldSettings.terrainMaskingEnabled() || state.bypassed()) {
             return;
         }
@@ -743,6 +756,13 @@ public final class RaytraceEngine {
         } catch (RuntimeException exception) {
             Log.fine("Immediate bubble reveal skipped for " + Game.name(player), exception);
             return;
+        }
+        if (saveForReset && !touched.isEmpty()) {
+            int gridSize = config.blockGrid().size();
+            long[] keys = new long[touched.size()];
+            int[] index = {0};
+            touched.forEach((key, depth) -> keys[index[0]++] = key);
+            state.noteRespawnBubble(world.getUID(), gridSize, keys);
         }
         state.bubbleMoved(BlockRay.floor(eyeX), BlockRay.floor(eyeY), BlockRay.floor(eyeZ));
         revealAll(player, state, world, worldSettings, touched, Integer.MAX_VALUE);
@@ -4211,7 +4231,7 @@ public final class RaytraceEngine {
     }
 
     // Whether every sample point on the entity silhouette is blocked.
-    private boolean isEntityOccluded(PlayerState state, GameWorld world, WorldSettings worldSettings, double ex, double ey, double ez, double baseX, double baseY, double baseZ, double width, double height, int threshold, boolean packetThread) {
+    boolean isEntityOccluded(PlayerState state, GameWorld world, WorldSettings worldSettings, double ex, double ey, double ez, double baseX, double baseY, double baseZ, double width, double height, int threshold, boolean packetThread) {
         width = Math.max(0.2, width);
         height = Math.max(0.2, height);
         double centerX = baseX;
@@ -4266,19 +4286,25 @@ public final class RaytraceEngine {
         return count >= threshold || probe.masked;
     }
 
-    // Stops a sight line at the first cell of terrain the viewer still sees as fake.
+    // Stops a sight line at the first block of terrain the viewer still sees as fake.
     final class MaskProbe implements BlockRay.CellVisitor {
         PlayerState state;
         GameWorld world;
         WorldSettings worldSettings;
         int gridSize;
         int maskCeilingY;
+        boolean surfaceDisabled;
         // This world's chunk bounds, looked up once for every ray of the entity.
         com.heonezen.raytrace.util.ConcurrentLongMap<CeilingEntry> bounds;
         long now;
-        // The chunk asked last and its bound: the cells of a sight line come chunk by chunk.
+        // The chunk asked last and its per-column ceilings: consecutive blocks usually stay in the same chunk.
         long lastChunk;
-        int lastBound;
+        CeilingEntry lastEntry;
+        // The cell asked last and whether the viewer earned it.
+        int lastCellX;
+        int lastCellY;
+        int lastCellZ;
+        boolean lastCellVisible;
         boolean masked;
 
         MaskProbe(PlayerState state, GameWorld world, WorldSettings worldSettings, int gridSize) {
@@ -4291,42 +4317,83 @@ public final class RaytraceEngine {
             this.worldSettings = worldSettings;
             this.gridSize = gridSize;
             this.maskCeilingY = worldSettings.maskCeilingY();
+            this.surfaceDisabled = worldSettings.surfaceBuffer() < 0;
             this.bounds = pointCeilings.get(world.getUID());
             this.now = System.nanoTime();
             this.lastChunk = Long.MIN_VALUE;
-            this.lastBound = 0;
+            this.lastEntry = null;
+            this.lastCellX = Integer.MIN_VALUE;
+            this.lastCellY = Integer.MIN_VALUE;
+            this.lastCellZ = Integer.MIN_VALUE;
+            this.lastCellVisible = false;
             this.masked = false;
             return this;
         }
 
-        // The highest masked Y of a chunk if known, otherwise MAX_VALUE (unknown counts as holding terrain: the safe answer).
-        private int bound(int chunkX, int chunkZ) {
+        private CeilingEntry entry(int chunkX, int chunkZ) {
             long key = chunkKey(chunkX, chunkZ);
             if (key != lastChunk) {
-                CeilingEntry entry = bounds == null ? null : bounds.get(key);
-                lastBound = entry != null && entry.boundUntil() > now ? entry.maxHard() : Integer.MAX_VALUE;
+                CeilingEntry cached = bounds == null ? null : bounds.get(key);
+                if (cached == null || cached.expiresAt() <= now) {
+                    CeilingEntry fresh = pointEntry(world, worldSettings, chunkX, chunkZ);
+                    if (fresh != null) {
+                        cached = fresh;
+                        bounds = pointCeilings.get(world.getUID());
+                    } else if (cached != null && cached.boundUntil() <= now) {
+                        cached = null;
+                    }
+                }
+                lastEntry = cached;
                 lastChunk = key;
             }
-            return lastBound;
+            return lastEntry;
+        }
+
+        @Override
+        public boolean perBlock() {
+            return true;
+        }
+
+        @Override
+        public boolean visitBlock(int x, int y, int z) {
+            if (y >= maskCeilingY) {
+                return true;
+            }
+            int cellX = Math.floorDiv(x, gridSize);
+            int cellY = Math.floorDiv(y, gridSize);
+            int cellZ = Math.floorDiv(z, gridSize);
+            if (cellX != lastCellX || cellY != lastCellY || cellZ != lastCellZ) {
+                lastCellX = cellX;
+                lastCellY = cellY;
+                lastCellZ = cellZ;
+                lastCellVisible = state.isCellVisible(cellX, cellY, cellZ, gridSize);
+            }
+            if (lastCellVisible) {
+                return true;
+            }
+            if (surfaceDisabled) {
+                masked = true;
+                return false;
+            }
+            CeilingEntry entry = entry(x >> 4, z >> 4);
+            if (entry == null) {
+                // Unloaded or unreadable heightmap: chunk masking falls back to flat maskCeilingY (fail-closed).
+                masked = true;
+                return false;
+            }
+            if (y >= entry.maxHard()) {
+                return true;
+            }
+            int ceiling = entry.ceilings()[((x & 15) << 4) | (z & 15)];
+            if (y < Math.min(maskCeilingY, ceiling)) {
+                masked = true;
+                return false;
+            }
+            return true;
         }
 
         @Override
         public boolean visit(int cellX, int cellY, int cellZ) {
-            // Whether this cell holds terrain the viewer has not earned (isMaskingCell, without its lookups per cell).
-            int minCellY = cellY * gridSize;
-            if (minCellY >= maskCeilingY || state.isCellVisible(cellX, cellY, cellZ, gridSize)) {
-                return true;
-            }
-            int minBlockX = cellX * gridSize;
-            int minBlockZ = cellZ * gridSize;
-            for (int chunkX = minBlockX >> 4; chunkX <= (minBlockX + gridSize - 1) >> 4; chunkX++) {
-                for (int chunkZ = minBlockZ >> 4; chunkZ <= (minBlockZ + gridSize - 1) >> 4; chunkZ++) {
-                    if (bound(chunkX, chunkZ) > minCellY) {
-                        masked = true;
-                        return false;
-                    }
-                }
-            }
             return true;
         }
     }
