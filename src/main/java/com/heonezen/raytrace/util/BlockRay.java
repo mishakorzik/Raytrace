@@ -128,16 +128,22 @@ public final class BlockRay {
                     }
                 }
             }
-            if (visitor != null && gridSize > 0) {
-                int cellX = Math.floorDiv(x, gridSize);
-                int cellY = Math.floorDiv(y, gridSize);
-                int cellZ = Math.floorDiv(z, gridSize);
-                if (cellX != lastCellX || cellY != lastCellY || cellZ != lastCellZ) {
-                    lastCellX = cellX;
-                    lastCellY = cellY;
-                    lastCellZ = cellZ;
-                    if (!visitor.visit(cellX, cellY, cellZ)) {
+            if (visitor != null) {
+                if (visitor.perBlock()) {
+                    if (y >= minY && y < maxY && !visitor.visitBlock(x, y, z)) {
                         return count;
+                    }
+                } else if (gridSize > 0) {
+                    int cellX = Math.floorDiv(x, gridSize);
+                    int cellY = Math.floorDiv(y, gridSize);
+                    int cellZ = Math.floorDiv(z, gridSize);
+                    if (cellX != lastCellX || cellY != lastCellY || cellZ != lastCellZ) {
+                        lastCellX = cellX;
+                        lastCellY = cellY;
+                        lastCellZ = cellZ;
+                        if (!visitor.visit(cellX, cellY, cellZ)) {
+                            return count;
+                        }
                     }
                 }
             }
@@ -238,9 +244,17 @@ public final class BlockRay {
         return value < truncated ? truncated - 1 : truncated;
     }
 
-    // Receives the grid cells a line passes through. Returning false stops the walk.
+    // Receives the grid cells (or individual blocks when perBlock() is true) a line passes through. Returning false stops the walk.
     public interface CellVisitor {
         boolean visit(int cellX, int cellY, int cellZ);
+
+        default boolean perBlock() {
+            return false;
+        }
+
+        default boolean visitBlock(int x, int y, int z) {
+            return true;
+        }
     }
 
     public static int signum(double value) {

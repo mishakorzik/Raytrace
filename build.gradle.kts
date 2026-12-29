@@ -14,7 +14,7 @@ plugins {
 }
 
 group = "com.heonezen"
-version = "1.0.6"
+version = "1.0.7"
 
 // This folder builds the Forge jar.
 val jarName = "Raytrace-Forge"
