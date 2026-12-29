@@ -58,7 +58,7 @@ public final class PlayerActivityListener implements Listener {
 
     @EventHandler(priority = EventPriority.MONITOR)
     void onRespawn(PlayerRespawnEvent event) {
-        engine.resetPlayer(event.getPlayer(), event.getRespawnLocation());
+        engine.resetPlayer(event.getPlayer(), event.getRespawnLocation(), true);
     }
 
     @EventHandler

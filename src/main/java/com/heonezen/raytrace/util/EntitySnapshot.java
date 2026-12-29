@@ -33,7 +33,10 @@ public record EntitySnapshot(UUID uuid, int entityId, double x, double y, double
 
     // The server level an entity is in, or null. Never checks the thread, so it is safe for entities of other regions.
     public static Object levelOf(Entity entity) {
-        Object handle = handleOf(entity);
+        return levelOfHandle(handleOf(entity));
+    }
+
+    public static Object levelOfHandle(Object handle) {
         if (handle == null || GET_LEVEL == null) {
             return null;
         }

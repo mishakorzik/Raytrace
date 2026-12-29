@@ -1218,9 +1218,12 @@ final class PlayerState {
         entityChecks.removeIf(staleCheck);
     }
 
+    private record PendingBubble(UUID worldId, int gridSize, long[] cellKeys) {}
+
     // Client resets (login, respawn, world change) seen on the Netty thread; the tick thread catches up with them.
     private final AtomicInteger clientResets = new AtomicInteger();
     private int handledClientResets;
+    private volatile PendingBubble pendingBubble;
     // Where forgetOutside last looked (tick thread only; a reset from Netty only empties the cells, which needs no new look).
     private boolean forgetValid;
     private int forgetCenterX;
@@ -1229,10 +1232,31 @@ final class PlayerState {
     // Ticks in a row the client's world and the player's world disagreed (tick thread only).
     private int worldMismatchTicks;
 
+    void noteRespawnBubble(UUID worldId, int gridSize, long[] cellKeys) {
+        if (worldId != null && cellKeys != null && cellKeys.length > 0) {
+            pendingBubble = new PendingBubble(worldId, gridSize, cellKeys);
+        }
+    }
+
+    void clearPendingBubble() {
+        pendingBubble = null;
+    }
+
     // The client has just dropped its whole world (any thread). Nothing it had earned or knew survives, and every
     // packet after this one belongs to newWorld; null keeps the current world when the packet names none.
     void onClientReset(World newWorld) {
         cells.clear();
+        PendingBubble pending = pendingBubble;
+        pendingBubble = null;
+        if (newWorld != null) {
+            world = newWorld;
+            noteWorldHeight(newWorld);
+            if (pending != null && pending.worldId().equals(newWorld.getUID())) {
+                for (long key : pending.cellKeys()) {
+                    cells.add(new CellPos(CellPos.unpackX(key), CellPos.unpackY(key), CellPos.unpackZ(key), pending.gridSize()));
+                }
+            }
+        }
         cellVersion.incrementAndGet();
         revealedAt.clear();
         hiddenEntities.clear();
@@ -1241,10 +1265,6 @@ final class PlayerState {
         knownSpawns.clear();
         forgetClientEntities();
         unmaskedChunks.clear();
-        if (newWorld != null) {
-            world = newWorld;
-            noteWorldHeight(newWorld);
-        }
         clientResets.incrementAndGet();
     }
 
@@ -1266,6 +1286,7 @@ final class PlayerState {
 
     // Forgets everything: used when the player changes world.
     void clear() {
+        pendingBubble = null;
         clearVisibleCells();
         clearEntities();
         lastEntityScanTick = Long.MIN_VALUE;

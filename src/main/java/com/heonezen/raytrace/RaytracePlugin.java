@@ -33,6 +33,7 @@ public final class RaytracePlugin extends JavaPlugin {
 
         // No other plugin is needed: each player's connection gets its own packet handler (see RaytraceEngine#installNativeHandler).
         Bukkit.getPluginManager().registerEvents(new PlayerActivityListener(config, engine), this);
+        registerPostRespawnListener();
 
         RaytraceCommand command = new RaytraceCommand(config, engine);
         PluginCommand pluginCommand = getCommand("raytrace");
@@ -49,12 +50,13 @@ public final class RaytracePlugin extends JavaPlugin {
         getLogger().info("  Cell size: blocks " + config.blockGrid().size() + ", entities " + config.entityGrid().size());
         getLogger().info("  Permissions: raytrace.admin (operators by default), raytrace.bypass (nobody by default)");
 
-        SelfCheckReport report = new SelfCheckReport(5);
+        SelfCheckReport report = new SelfCheckReport(6);
         // What this server's internals allow: each problem is a warning of its own, each working part one passed check.
         report.check("chunk masking support", engine.chunkMaskingProblem(), "the terrain is sent unmasked; mobs, players and effects are still hidden");
         report.check("block-change packets", engine.blockUpdateSupportProblem(), "hidden block changes are dropped, and visible changes bundled with them may be missed until the next chunk update");
         report.check("positional effects", engine.effectPositionSupportProblem(), "sounds, particles, explosions and block events may reveal hidden activity");
         report.check("entity spawn filter", NativeProtocol.entitySpawnSupportProblem(), "a hidden entity may be visible for a moment before the scan removes it");
+        report.check("entity tracker", com.heonezen.raytrace.util.Tracker.problem(), "hidden entities fall back to Player#hideEntity/showEntity instead of direct tracker resend");
         report.check("block shapes", com.heonezen.raytrace.util.NmsBlockReader.shapesAvailable() ? null : com.heonezen.raytrace.util.NmsBlockReader.shapeFailure(), "partial blocks (stairs, slabs) count as full blocks");
         report.check("light resend", com.heonezen.raytrace.util.NmsBlockReader.lightUpdateProblem(), "terrain that turns real keeps the dark light of its mask until the server sends light there again");
         report.check("packet bundles", engine.bundleSupportProblem(), "spawns inside bundles may be visible for a moment");
@@ -154,7 +156,25 @@ public final class RaytracePlugin extends JavaPlugin {
             report.groupDone();
             runChunkMaskSelfTest(report);
             runCoverageSelfTest(report);
+            runVisibilitySelfTest(report);
         }, 100L);
+    }
+
+    // Reproduces issue #2: players invisible after respawn/teleport on an open platform at y=96.
+    private void runVisibilitySelfTest(SelfCheckReport report) {
+        org.bukkit.configuration.ConfigurationSection grids = getConfig().getConfigurationSection("grids");
+        try {
+            for (com.heonezen.raytrace.engine.VisibilitySelfCheck.Result result : com.heonezen.raytrace.engine.VisibilitySelfCheck.run(this, grids)) {
+                if (result.passed()) {
+                    report.pass(1);
+                } else {
+                    report.fail("player visibility: " + result.name(), result.detail());
+                }
+            }
+        } catch (Throwable throwable) {
+            report.fail("player visibility", "could not run: " + throwable);
+        }
+        report.groupDone();
     }
 
     // With the configured grid: a deep shaft's far walls must turn real for an idle player, nothing behind them. Runs off-thread.
@@ -214,6 +234,33 @@ public final class RaytracePlugin extends JavaPlugin {
         } catch (RuntimeException exception) {
             report.fail("chunk masking", "could not be scheduled on the world region: " + exception);
             report.groupDone();
+        }
+    }
+
+    private void registerPostRespawnListener() {
+        try {
+            Class<? extends org.bukkit.event.Event> postRespawn = Class
+                    .forName("com.destroystokyo.paper.event.player.PlayerPostRespawnEvent")
+                    .asSubclass(org.bukkit.event.Event.class);
+            java.lang.reflect.Method getPlayer = postRespawn.getMethod("getPlayer");
+            Bukkit.getPluginManager().registerEvent(
+                    postRespawn,
+                    new org.bukkit.event.Listener() {},
+                    org.bukkit.event.EventPriority.MONITOR,
+                    (listener, event) -> {
+                        try {
+                            Object player = getPlayer.invoke(event);
+                            if (player instanceof org.bukkit.entity.Player bukkitPlayer) {
+                                engine.resetPlayer(bukkitPlayer);
+                            }
+                        } catch (Throwable ignored) {
+                            // keep running
+                        }
+                    },
+                    this
+            );
+        } catch (LinkageError | ReflectiveOperationException ignored) {
+            // Non-Paper server: PlayerRespawnEvent already runs with saved respawn bubble.
         }
     }
 

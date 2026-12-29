@@ -183,6 +183,17 @@ public final class SurfaceHeights {
     // A chunk's per-column ceilings (soil buffer) and hard cutoffs (ores). fromTerrain false is a flat fallback, never cached.
     public record ChunkCeilings(int[] values, int[] oreValues, boolean fromTerrain) {}
 
+    // Self-checks only: made-up per-column ceilings for a virtual world with no server level behind it.
+    private static final Map<java.util.UUID, int[]> TEST_SURFACES = new ConcurrentHashMap<>();
+
+    static void useTestSurfaces(World world, int[] surfaces) {
+        if (surfaces == null) {
+            TEST_SURFACES.remove(world.getUID());
+        } else {
+            TEST_SURFACES.put(world.getUID(), surfaces);
+        }
+    }
+
     // Per-column ceilings indexed by x * 16 + z; packet height map first, then the loaded chunk.
     public static ChunkCeilings ceilingsForChunk(World world, WorldSettings worldSettings, int chunkX, int chunkZ, Object chunkData) {
         int configuredCeiling = Math.min(worldSettings.maskCeilingY(), world.getMaxHeight());
@@ -195,6 +206,17 @@ public final class SurfaceHeights {
         int surfaceBuffer = worldSettings.surfaceBuffer();
         if (surfaceBuffer < 0 || configuredCeiling <= minY) {
             return new ChunkCeilings(ceilings, oreCeilings, false);
+        }
+        if (!TEST_SURFACES.isEmpty()) {
+            int[] test = TEST_SURFACES.get(world.getUID());
+            if (test != null) {
+                for (int i = 0; i < 256; i++) {
+                    int surfaceY = test[i];
+                    ceilings[i] = resolveCeiling(configuredCeiling, minY, surfaceBuffer, false, surfaceY);
+                    oreCeilings[i] = resolveHardCeiling(configuredCeiling, minY, surfaceY);
+                }
+                return new ChunkCeilings(ceilings, oreCeilings, true);
+            }
         }
 
         // Packet height map: plain data, safe on the Netty thread.

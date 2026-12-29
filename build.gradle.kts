@@ -7,7 +7,7 @@ plugins {
 }
 
 group = "com.heonezen"
-version = "1.0.6"
+version = "1.0.7"
 
 // The plugin is compiled against the 1.20.4 API on Java 17: the newest API that still runs on Java 17. Newer calls sit in compat
 // and are used only when the server has them. -PpaperVersion=1.21.11-R0.1-SNAPSHOT -PjavaRelease=21 builds against the newest.
