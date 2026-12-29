@@ -9,6 +9,7 @@ import com.heonezen.raytrace.diagnostics.ChunkMaskSelfTest;
 import com.heonezen.raytrace.diagnostics.NativePacketSelfTest;
 import com.heonezen.raytrace.diagnostics.RayMathSelfTest;
 import com.heonezen.raytrace.engine.FrontierSelfCheck;
+import com.heonezen.raytrace.engine.VisibilitySelfCheck;
 import com.heonezen.raytrace.engine.RaytraceEngine;
 import com.heonezen.raytrace.engine.SurfaceHeights;
 import com.heonezen.raytrace.platform.BlockStates;
@@ -128,7 +129,7 @@ public final class RaytraceMod implements DedicatedServerModInitializer {
         event(FabricEvents.listen(PLAYER_EVENTS, "AFTER_RESPAWN", null, arguments -> {
             RaytraceEngine current = engine;
             if (current != null) {
-                current.resetPlayer(arguments[1]);
+                current.resetPlayer(arguments[1], true);
             }
             return null;
         }), "respawn", false);
@@ -187,7 +188,7 @@ public final class RaytraceMod implements DedicatedServerModInitializer {
         Log.info("  Cell size: blocks " + loaded.blockGrid().size() + ", entities " + loaded.entityGrid().size());
         Log.info("  Permissions: " + Permissions.describe());
 
-        SelfCheckReport report = new SelfCheckReport(5);
+        SelfCheckReport report = new SelfCheckReport(6);
         // What this server's internals allow: each problem is a warning of its own, each working part one passed check.
         report.check("server access", firstProblem(Game.serverProblem(), Game.playerProblem()), "nothing can be protected");
         report.check("loaded chunks", NmsBlockReader.problem(), "rays see no terrain, so nothing underground becomes real for players");
@@ -371,7 +372,26 @@ public final class RaytraceMod implements DedicatedServerModInitializer {
             report.groupDone();
             runChunkMaskSelfTest(report);
             runCoverageSelfTest(report);
+            runVisibilitySelfTest(report);
         }, 100L);
+    }
+
+    // Reproduces issue #2: players invisible after respawn/teleport on an open platform at y=96.
+    private void runVisibilitySelfTest(SelfCheckReport report) {
+        RaytraceConfig current = config;
+        YamlSection grids = current == null ? null : current.gridsSection();
+        try {
+            for (VisibilitySelfCheck.Result result : VisibilitySelfCheck.run(grids)) {
+                if (result.passed()) {
+                    report.pass(1);
+                } else {
+                    report.fail("player visibility: " + result.name(), result.detail());
+                }
+            }
+        } catch (Throwable throwable) {
+            report.fail("player visibility", "could not run: " + throwable);
+        }
+        report.groupDone();
     }
 
     // With the configured grid: a deep shaft's far walls must turn real for an idle player, nothing behind them. Off-thread.
