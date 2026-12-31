@@ -8,10 +8,11 @@ issueTrackerURL="https://github.com/mishakorzik/Raytrace/issues"
 modId="raytrace"
 version="${version}"
 displayName="Raytrace"
+displayTest="IGNORE_ALL_VERSION"
 authors="com.heonezen"
 description='''
 Packet-level anti-ESP and anti-Xray protection. Hides terrain, ores, entities and hidden activity from clients until a player can
-legitimately see it. Server side only: nothing is needed on the client.
+legitimately see it. Works on a dedicated server, in singleplayer and in a LAN world.
 '''
 
 [[dependencies.raytrace]]
@@ -19,4 +20,4 @@ modId="minecraft"
 type="required"
 versionRange="[1.20.2,)"
 ordering="NONE"
-side="SERVER"
+side="BOTH"

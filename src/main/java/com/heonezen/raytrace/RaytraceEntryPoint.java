@@ -27,6 +27,7 @@ import com.heonezen.raytrace.platform.Tracker;
 import com.heonezen.raytrace.protocol.NativeProtocol;
 import com.heonezen.raytrace.util.Mappings;
 import com.heonezen.raytrace.util.NmsBlockReader;
+import com.heonezen.raytrace.util.UpdateCheck;
 import com.mojang.brigadier.CommandDispatcher;
 
 import java.nio.file.Path;
@@ -233,6 +234,9 @@ public class RaytraceEntryPoint {
         Log.info("  Worlds: " + worldNames(loaded.protectedWorlds()));
         Log.info("  Cell size: blocks " + loaded.blockGrid().size() + ", entities " + loaded.entityGrid().size());
         Log.info("  Permissions: " + Permissions.describe());
+        if (loaded.checkForUpdate()) {
+            UpdateCheck.check(modVersion(), Log::info, Log::warning);
+        }
 
         SelfCheckReport report = new SelfCheckReport(6);
         // What this server's internals allow: each problem is a warning of its own, each working part one passed check.
