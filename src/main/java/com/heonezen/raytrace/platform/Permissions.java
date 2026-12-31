@@ -8,7 +8,7 @@ import java.lang.reflect.Method;
 import java.util.function.Predicate;
 
 // Permissions: raytrace.admin (the commands; operators by default) and raytrace.bypass (no hiding; nobody by default). With the
-// fabric-permissions-api installed (LuckPerms and others provide it) both are checked through it; without it raytrace.admin falls
+// fabric-permissions-api installed (a permissions mod provides it) both are checked through it; without it raytrace.admin falls
 // back to operator level 2 and raytrace.bypass is off for everyone.
 public final class Permissions {
 
@@ -191,7 +191,7 @@ public final class Permissions {
 
     // Which permission system is in use, for the start-up log.
     public static String describe() {
-        return Api.PERMISSIONS != null ? "fabric-permissions-api" : "operator level " + ADMIN_LEVEL + " (install a permissions mod such as LuckPerms to use raytrace.admin / raytrace.bypass)";
+        return Api.PERMISSIONS != null ? "fabric-permissions-api" : "operator level " + ADMIN_LEVEL + " (install a permissions mod to use raytrace.admin / raytrace.bypass)";
     }
 
     // Why the operator check cannot be made, or null.

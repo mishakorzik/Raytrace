@@ -10,9 +10,9 @@
     "sources": "https://github.com/mishakorzik/Raytrace"
   },
   "license": "GPL-3.0",
-  "environment": "server",
+  "environment": "*",
   "entrypoints": {
-    "server": ["com.heonezen.raytrace.RaytraceMod"]
+    "main": ["com.heonezen.raytrace.RaytraceMod"]
   },
   "depends": {
     "fabricloader": ">=0.14.0",

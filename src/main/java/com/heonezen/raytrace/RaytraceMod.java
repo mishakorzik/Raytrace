@@ -28,8 +28,9 @@ import com.heonezen.raytrace.platform.Tracker;
 import com.heonezen.raytrace.protocol.NativeProtocol;
 import com.heonezen.raytrace.util.Mappings;
 import com.heonezen.raytrace.util.NmsBlockReader;
+import com.heonezen.raytrace.util.UpdateCheck;
 import com.mojang.brigadier.CommandDispatcher;
-import net.fabricmc.api.DedicatedServerModInitializer;
+import net.fabricmc.api.ModInitializer;
 import net.fabricmc.loader.api.FabricLoader;
 
 import java.nio.file.Path;
@@ -37,7 +38,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 // Packet-level anti-ESP and anti-Xray protection for Fabric servers, Minecraft 1.18 - 26.x, from one jar.
-public final class RaytraceMod implements DedicatedServerModInitializer {
+public final class RaytraceMod implements ModInitializer {
 
     private static final String LIFECYCLE = "net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents";
     private static final String TICKS = "net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents";
@@ -60,7 +61,7 @@ public final class RaytraceMod implements DedicatedServerModInitializer {
     private final Placements.Reveal reveal = this::revealIfMasked;
 
     @Override
-    public void onInitializeServer() {
+    public void onInitialize() {
         // Only events are registered here: the game's registries are not complete yet. Everything else starts with the server.
         event(FabricEvents.listen(LIFECYCLE, "SERVER_STARTED", null, arguments -> {
             onServerStarted(arguments[0]);
@@ -187,6 +188,9 @@ public final class RaytraceMod implements DedicatedServerModInitializer {
         Log.info("  Worlds: " + worldNames(loaded.protectedWorlds()));
         Log.info("  Cell size: blocks " + loaded.blockGrid().size() + ", entities " + loaded.entityGrid().size());
         Log.info("  Permissions: " + Permissions.describe());
+        if (loaded.checkForUpdate()) {
+            UpdateCheck.check(modVersion(), Log::info, Log::warning);
+        }
 
         SelfCheckReport report = new SelfCheckReport(6);
         // What this server's internals allow: each problem is a warning of its own, each working part one passed check.

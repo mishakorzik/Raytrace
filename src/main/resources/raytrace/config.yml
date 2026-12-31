@@ -12,6 +12,10 @@
 # running either way.
 # Times are in microseconds (1000 = 1 ms); intervals in ticks (20 ticks = 1 second).
 
+# Checks the published version file on start and prints whether a newer build exists. The request runs on its own
+# thread with a 10 second timeout, so it never delays the server.
+check-for-update: true
+
 worlds:
   # One section per world (dimension), by its id: "minecraft:overworld", "minecraft:the_nether", "minecraft:the_end", or
   # a modded
@@ -278,10 +282,8 @@ important-sounds:
   - raid
   - bell
 
-# Locator bar (1.21.6+). Near a player the server sends their exact block position, which a modified client can read
-# through any wall.
-#   true: the bar keeps working, but for every player the viewer cannot see right now it only gets the direction - like
-#     the vanilla bar for far players. The exact position is sent once that player is visible.
+# Locator bar (1.21.6+). Near a player the server sends their exact block position, which a modified client can read through any wall.
+#   true: the bar keeps working, but for every player the viewer cannot see right now it only gets the direction - like the vanilla bar for far players. The exact position is sent once that player is visible.
 #   false: the bar gets what vanilla sends (exact positions nearby).
 hide-locator-positions: true
 
