@@ -54,6 +54,7 @@ public final class RaytraceConfig {
     private static final long DEFAULT_ENTITY_SCAN_MICROS_PER_TICK = 4_000L;
 
     private volatile boolean hideLocatorPositions = true;
+    private volatile boolean checkForUpdate = true;
     private volatile GridSettings grids = new GridSettings(new GridSettings.BlockGrid(DEFAULT_BLOCK_GRID_SIZE, 1, 2L, 1.2, 6.0, 4.0, DEFAULT_MAX_STEPS, DEFAULT_TARGET_RAYS, DEFAULT_MAX_REVEALED, DEFAULT_SCAN_MICROS, DEFAULT_SCAN_MICROS_PER_TICK, 1), new GridSettings.EntityGrid(8, 2L, 128.0, 1, DEFAULT_ENTITY_SCAN_MICROS, DEFAULT_ENTITY_SCAN_MICROS_PER_TICK));
 
     public RaytraceConfig(Plugin plugin) {
@@ -103,6 +104,7 @@ public final class RaytraceConfig {
         Map<String, WorldSettings> parsedWorlds = parseWorlds(config);
         boolean parsedHideEffects = booleanSetting(config, "", "hide-effects", true);
         boolean parsedHideLocator = booleanSetting(config, "", "hide-locator-positions", true);
+        boolean parsedCheckForUpdate = booleanSetting(config, "", "check-for-update", true);
         double parsedFarSoundDistance = doubleSetting(config, "", "far-sound-distance", 48.0, 1.0, 128.0);
         String[] parsedImportantSounds = parseImportantSounds(config);
         GridSettings parsedGrids = parseGrids(config);
@@ -111,6 +113,7 @@ public final class RaytraceConfig {
         this.worlds = Collections.unmodifiableMap(new LinkedHashMap<>(parsedWorlds));
         this.hideEffects = parsedHideEffects;
         this.hideLocatorPositions = parsedHideLocator;
+        this.checkForUpdate = parsedCheckForUpdate;
         this.farSoundDistance = parsedFarSoundDistance;
         this.importantSounds = parsedImportantSounds;
         this.grids = parsedGrids;
@@ -334,6 +337,11 @@ public final class RaytraceConfig {
     // Whether the locator bar may only show a direction for entities the viewer cannot see.
     public boolean hideLocatorPositions() {
         return hideLocatorPositions;
+    }
+
+    // Whether the start-up update check makes a request to the published version file.
+    public boolean checkForUpdate() {
+        return checkForUpdate;
     }
 
     public double farSoundDistance() {

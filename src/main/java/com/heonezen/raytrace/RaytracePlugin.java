@@ -9,6 +9,7 @@ import com.heonezen.raytrace.diagnostics.RayMathSelfTest;
 import com.heonezen.raytrace.engine.RaytraceEngine;
 import com.heonezen.raytrace.listener.PlayerActivityListener;
 import com.heonezen.raytrace.protocol.NativeProtocol;
+import com.heonezen.raytrace.util.UpdateCheck;
 import org.bukkit.Bukkit;
 import org.bukkit.Location;
 import org.bukkit.World;
@@ -49,6 +50,9 @@ public final class RaytracePlugin extends JavaPlugin {
         getLogger().info("  Worlds: " + worldNames(config.protectedWorlds()));
         getLogger().info("  Cell size: blocks " + config.blockGrid().size() + ", entities " + config.entityGrid().size());
         getLogger().info("  Permissions: raytrace.admin (operators by default), raytrace.bypass (nobody by default)");
+        if (config.checkForUpdate()) {
+            UpdateCheck.check(getDescription().getVersion(), message -> getLogger().info(message), message -> getLogger().warning(message));
+        }
 
         SelfCheckReport report = new SelfCheckReport(6);
         // What this server's internals allow: each problem is a warning of its own, each working part one passed check.
