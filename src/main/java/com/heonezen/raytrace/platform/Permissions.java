@@ -13,7 +13,7 @@ import java.lang.reflect.Proxy;
 import java.util.function.Predicate;
 
 // Permissions: raytrace.admin (the commands; operators by default) and raytrace.bypass (no hiding; nobody by default). Both are
-// Forge permission nodes, which a permissions mod (LuckPerms, FTB Ranks and others) can grant; without one the nodes answer
+// Forge permission nodes, which a permissions mod can grant; without one the nodes answer
 // "no" and raytrace.admin falls back to operator level 2, so a plain server behaves as before.
 //
 // The nodes have to be handed to the API while it is being built: Forge fires PermissionGatherEvent.Nodes on the game bus
